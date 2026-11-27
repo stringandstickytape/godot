@@ -309,6 +309,7 @@ private:
 	double t_last_seen = 0.0;
 	double t_eos = 0.0;
 	double last_progress = 0.0;
+	double t_waiting = 0.0; // Since when the decoder has had input and the CAPTURE buffers it needs, with no progress.
 	IoctlError ioctl_errors[32];
 	uint32_t ioctl_error_count = 0;
 	uint32_t vp9_bit_depth = 0; // From the uncompressed header of the latest VP9 keyframe fed (0: none yet).

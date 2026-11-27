@@ -178,8 +178,8 @@ bool V4L2Decoder::_check_vp9_faults(double p_now) {
 		return true;
 	}
 	if (t_unanswered > 0.0) {
-		if (pending_reconfig || ended || (capture_configured && capture_in_driver == 0)) {
-			// Not the decoder's doing: a resolution change, the end, or the consumer holds every CAPTURE buffer.
+		if (pending_reconfig || ended || (capture_configured && capture_in_driver < MAX(capture_min, 1u))) {
+			// Not the decoder's doing: a resolution change, the end, or the consumer holds the CAPTURE buffers it needs.
 			t_unanswered = p_now;
 		} else if (p_now - t_unanswered > VP9_NO_FRAME_SECONDS) {
 			_fail_decoder(vformat("VP9 decoder fault: no picture for %.1f s after %d access units were fed (%d OUTPUT and %d CAPTURE buffers in the driver). Stopping the hardware session.",
@@ -1571,6 +1571,7 @@ void V4L2Decoder::_publish_stats() {
 void V4L2Decoder::_run() {
 	const double timeout = timeout_ms / 1000.0;
 	last_progress = _now();
+	t_waiting = last_progress;
 	while (!exit_requested.is_set()) {
 		double now = _now();
 		_process_inbox();
@@ -1690,10 +1691,20 @@ void V4L2Decoder::_run() {
 		}
 
 		// Waiting on the decoder: it holds input and has somewhere to put the output, or a drain is in progress.
-		const bool waiting = (output_in_driver > 0 && (capture_in_driver > 0 || !capture_configured)) || (stop_sent && !ended) || pending_reconfig;
-		if (waiting && now - last_progress > timeout) {
+		// Not while the consumer holds the CAPTURE buffers: the decoder needs capture_min of them (its reference pictures and
+		// one to fill) and stops, in good health, with fewer. A paused film keeps the frames it has; on the headset's 0.5.11
+		// firmware a pause of 5 s was taken for a hang (2026-11-27). The time is counted from when the decoder last had
+		// what it needs.
+		const bool starved = capture_configured && !pending_reconfig && capture_in_driver < MAX(capture_min, 1u);
+		const bool waiting = !starved && ((output_in_driver > 0 && (capture_in_driver > 0 || !capture_configured)) || (stop_sent && !ended) || pending_reconfig);
+		if (!waiting) {
+			t_waiting = now;
+		} else if (last_progress > t_waiting) {
+			t_waiting = last_progress;
+		}
+		if (waiting && now - t_waiting > timeout) {
 			_fail_decoder(vformat("HANG: the decoder made no progress for %.1f s (%d OUTPUT and %d CAPTURE buffers in the driver, stop sent %s, reconfig %s). Firmware hang? Check 'sudo dmesg | grep -iE \"iris|0x5000003\"'. Closing the session; don't SIGKILL a process stuck in a decoder ioctl.",
-					now - last_progress, output_in_driver, capture_in_driver, stop_sent ? "yes" : "no", pending_reconfig ? "yes" : "no"));
+					now - t_waiting, output_in_driver, capture_in_driver, stop_sent ? "yes" : "no", pending_reconfig ? "yes" : "no"));
 			break;
 		}
 	}
