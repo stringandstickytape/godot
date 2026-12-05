@@ -141,6 +141,14 @@ private:
 	static constexpr uint32_t VP9_ERROR_RUN = 8; // Buffers with V4L2_BUF_FLAG_ERROR in a row, without a good frame.
 	static constexpr uint32_t VP9_UNANSWERED_AUS = 3; // The no-frame timer starts when this many are fed since the last frame.
 	static constexpr double VP9_NO_FRAME_SECONDS = 4.0;
+	// The mainline-style iris driver (SteamOS 0.5.10 and later): the size declared on OUTPUT for a stream larger than
+	// this in either direction. With its own size declared, an 8192x4096 10-bit stream is refused at STREAMON (ENOMEM);
+	// with this one it starts, and the real size comes with the source change. Measured on SteamOS 0.5.11, 2026-12-05
+	// (the player's repository, spikes/06-decoder-0511).
+	static constexpr int START_WIDTH = 4096;
+	static constexpr int START_HEIGHT = 2320;
+	static constexpr uint32_t ENOMEM_RETRIES = 1;
+	static constexpr uint64_t SETTLE_USEC = 50000;
 
 	struct OutputBuffer {
 		void *map = nullptr;
@@ -275,6 +283,14 @@ private:
 	uint32_t capture_in_driver = 0;
 	uint32_t capture_min = 0;
 	uint32_t capture_setups = 0;
+	// The driver that follows mainline Linux (SteamOS 0.5.10 and later), known by V4L2_FMT_FLAG_DYN_RESOLUTION on the
+	// coded format; Valve's earlier fork does not set it. All the buffers of a session share one address space of about
+	// 2 GiB, each in a power-of-two slot, and the driver's own buffers are allocated in it at STREAMON. So a large
+	// stream is declared small (START_WIDTH), and CAPTURE starts with the driver's minimum of buffers and gets the rest
+	// one at a time after STREAMON, as many as fit.
+	bool mainline_iris = false;
+	// STREAMON CAPTURE refused for lack of room at a film's start, and the session started again (see _run()).
+	uint32_t enomem_retries = 0;
 	bool data_offset_logged = false;
 	uint32_t generation = 0;
 	uint32_t serial = 0;
@@ -372,7 +388,8 @@ private:
 	Error _queue_capture(uint32_t p_index);
 	Error _setup_capture();
 	void _teardown_capture(const char *p_why);
-	void _explain_enomem(const char *p_what);
+	String _explain_enomem(const char *p_what, int p_errno, uint32_t p_buffers, uint64_t p_buffer_size);
+	Error _export_capture(uint32_t p_index);
 	void _handle_events();
 	int _dequeue_capture();
 	void _send_stop();

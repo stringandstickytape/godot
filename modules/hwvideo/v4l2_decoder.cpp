@@ -30,6 +30,8 @@
 
 #include "v4l2_decoder.h"
 
+#include "dmabuf_image.h"
+
 #include "core/config/project_settings.h"
 #include "core/object/class_db.h"
 #include "core/os/os.h"
@@ -62,6 +64,9 @@ extern "C" {
 #endif
 #ifndef V4L2_PIX_FMT_VP9
 #define V4L2_PIX_FMT_VP9 v4l2_fourcc('V', 'P', '9', '0')
+#endif
+#ifndef V4L2_FMT_FLAG_DYN_RESOLUTION
+#define V4L2_FMT_FLAG_DYN_RESOLUTION 0x0008
 #endif
 
 static constexpr uint32_t OUTPUT_TYPE = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
@@ -351,15 +356,37 @@ Error V4L2Decoder::_setup_output() {
 	uint64_t want = output_buffer_size > 0 ? (uint64_t)output_buffer_size : CLAMP((uint64_t)output_size.width * output_size.height * 3 / 4, (uint64_t)1 << 20, (uint64_t)16 << 20);
 	want = (want + 4095) & ~(uint64_t)4095;
 
+	// Which driver: see mainline_iris.
+	mainline_iris = false;
+	for (uint32_t i = 0;; i++) {
+		struct v4l2_fmtdesc description = {};
+		description.index = i;
+		description.type = OUTPUT_TYPE;
+		if (IOCTL_QUIET(VIDIOC_ENUM_FMT, &description, EINVAL, 0) < 0) {
+			break;
+		}
+		if (description.pixelformat == codec_fourcc) {
+			mainline_iris = (description.flags & V4L2_FMT_FLAG_DYN_RESOLUTION) != 0;
+			break;
+		}
+	}
+	// A large stream starts under a smaller size on that driver; the decoder reports the real one with the source change,
+	// before any CAPTURE buffer exists. output_size stays the stream's.
+	Size2i declared = output_size;
+	if (mainline_iris && (output_size.width > START_WIDTH || output_size.height > START_HEIGHT)) {
+		declared = Size2i(START_WIDTH, START_HEIGHT);
+		_log(vformat("%dx%d is declared to the decoder as %dx%d at the start (the mainline-style driver has no room for its own buffers otherwise).", output_size.width, output_size.height, declared.width, declared.height));
+	}
+
 	struct v4l2_format format = {};
 	format.type = OUTPUT_TYPE;
 	format.fmt.pix_mp.pixelformat = codec_fourcc;
-	format.fmt.pix_mp.width = output_size.width;
-	format.fmt.pix_mp.height = output_size.height;
+	format.fmt.pix_mp.width = declared.width;
+	format.fmt.pix_mp.height = declared.height;
 	format.fmt.pix_mp.num_planes = 1;
 	format.fmt.pix_mp.plane_fmt[0].sizeimage = (uint32_t)want;
 	if (IOCTL(VIDIOC_S_FMT, &format) < 0) {
-		_fail(vformat("S_FMT OUTPUT %s %dx%d failed: %s.", _fourcc_to_string(codec_fourcc), output_size.width, output_size.height, strerror(errno)));
+		_fail(vformat("S_FMT OUTPUT %s %dx%d failed: %s.", _fourcc_to_string(codec_fourcc), declared.width, declared.height, strerror(errno)));
 		return FAILED;
 	}
 	if (format.fmt.pix_mp.pixelformat != codec_fourcc) {
@@ -367,7 +394,7 @@ Error V4L2Decoder::_setup_output() {
 		return ERR_UNAVAILABLE;
 	}
 	output_sizeimage = format.fmt.pix_mp.plane_fmt[0].sizeimage;
-	_log(vformat("S_FMT OUTPUT %s %dx%d: sizeimage %d (asked %d).", _fourcc_to_string(codec_fourcc), output_size.width, output_size.height, output_sizeimage, want));
+	_log(vformat("S_FMT OUTPUT %s %dx%d: sizeimage %d (asked %d).", _fourcc_to_string(codec_fourcc), declared.width, declared.height, output_sizeimage, want));
 
 	struct v4l2_requestbuffers request = {};
 	request.count = output_buffer_count;
@@ -1011,14 +1038,42 @@ Error V4L2Decoder::_queue_capture(uint32_t p_index) {
 	return OK;
 }
 
-void V4L2Decoder::_explain_enomem(const char *p_what) {
-	if (errno != ENOMEM) {
-		return;
+// Logs why a CAPTURE REQBUFS or STREAMON was refused with ENOMEM. Returns the reason in words for the viewer: empty when
+// p_errno is another error, and on the earlier driver, where the cause is its admission check and a retry can pass.
+String V4L2Decoder::_explain_enomem(const char *p_what, int p_errno, uint32_t p_buffers, uint64_t p_buffer_size) {
+	if (p_errno != ENOMEM) {
+		return String();
+	}
+	if (mainline_iris) {
+		uint64_t slot = 1;
+		while (slot < p_buffer_size) {
+			slot <<= 1;
+		}
+		_log(vformat("%s ENOMEM: the decoder's address space is full. Every buffer of the session takes a power-of-two slot in about 2 GiB, and the decoder's own reference pictures are in it too: %d CAPTURE buffers of %d bytes take %d MiB.",
+				p_what, p_buffers, (int64_t)p_buffer_size, (int64_t)((slot * p_buffers) >> 20)));
+		return vformat("The headset's video decoder has too little memory for this %dx%d video.", output_size.width, output_size.height);
 	}
 	const double rate = _queued_rate();
 	const double mbpf = (double)((output_size.width + 15) / 16) * (double)((output_size.height + 15) / 16);
 	_log(vformat("%s ENOMEM: most likely the driver's admission check, not memory: mbpf %d x max(30, queued rate ~%d fps) = %d vs MAX_MBPS 7833600 (dmesg: 'current session not supported(-12)').",
 			p_what, (int64_t)mbpf, (int64_t)rate, (int64_t)(mbpf * MAX(rate, 30.0))));
+	return String();
+}
+
+// VIDIOC_EXPBUF of CAPTURE buffer p_index into capture[p_index].fd.
+Error V4L2Decoder::_export_capture(uint32_t p_index) {
+	struct v4l2_exportbuffer export_buffer = {};
+	export_buffer.type = CAPTURE_TYPE;
+	export_buffer.index = p_index;
+	export_buffer.plane = 0;
+	export_buffer.flags = O_RDWR | O_CLOEXEC;
+	if (IOCTL(VIDIOC_EXPBUF, &export_buffer) < 0) {
+		return FAILED;
+	}
+	capture[p_index].fd = export_buffer.fd;
+	capture[p_index].queued = false;
+	_log_verbose(vformat("  CAPTURE[%d]: dmabuf fd %d, %d bytes.", p_index, export_buffer.fd, (int64_t)lseek(export_buffer.fd, 0, SEEK_END)));
+	return OK;
 }
 
 // Only after SOURCE_CHANGE: the CAPTURE format is valid only from then on. The driver can DMA a full frame into too-small
@@ -1140,32 +1195,43 @@ Error V4L2Decoder::_setup_capture() {
 	control.id = V4L2_CID_MIN_BUFFERS_FOR_CAPTURE;
 	capture_min = IOCTL_QUIET(VIDIOC_G_CTRL, &control, EINVAL, 0) == 0 ? (uint32_t)control.value : 0;
 	const uint32_t count = CLAMP(MAX((uint32_t)capture_buffer_count, capture_min + 2), 2u, MAX_CAPTURE_BUFFERS);
+	// The mainline-style driver: its minimum now, the rest after STREAMON (see mainline_iris). With all of them asked here,
+	// STREAMON refuses 12 P010 buffers of 7680x3840 that it takes the other way; buffers added before STREAMON are refused
+	// with it too.
+	const bool add_late = mainline_iris && capture_min > 0 && capture_min < count;
+	if (mainline_iris && capture_setups == 0 && DmabufImage::has_pending_frees()) {
+		// The film before this one has closed, but the GPU images of its CAPTURE buffers live until their last frames are
+		// done, and the buffers with them, in the same address space these need. The consumer frees them as the frames
+		// pass (HWVideoTexture::update()); a few frames is enough.
+		const double t_wait = _now();
+		while (DmabufImage::has_pending_frees() && _now() - t_wait < 0.5 && !exit_requested.is_set()) {
+			OS::get_singleton()->delay_usec(4000);
+		}
+		// The kernel lets go of a buffer a little after the GPU driver does: without this pause, 2 of 21 film changes into
+		// an 8192x4096 10-bit stream were refused at STREAMON (and started again, a second later).
+		OS::get_singleton()->delay_usec(SETTLE_USEC);
+		_log(vformat("waited %.0f ms for the buffers of the film before this one to be freed%s.", (_now() - t_wait) * 1e3, DmabufImage::has_pending_frees() ? " (some are still there)" : ""));
+	}
+	const uint32_t first_count = add_late ? MAX(capture_min, 2u) : count;
 
 	struct v4l2_requestbuffers request = {};
-	request.count = count;
+	request.count = first_count;
 	request.type = CAPTURE_TYPE;
 	request.memory = V4L2_MEMORY_MMAP;
 	if (IOCTL(VIDIOC_REQBUFS, &request) < 0 || request.count == 0) {
-		_explain_enomem("REQBUFS CAPTURE");
-		_fail(vformat("REQBUFS CAPTURE failed: %s.", request.count == 0 ? "0 buffers" : strerror(errno)));
+		const int e = errno;
+		const String why = request.count == 0 ? String() : _explain_enomem("REQBUFS CAPTURE", e, first_count, pf.plane_fmt[0].sizeimage);
+		_fail(why.is_empty() ? vformat("REQBUFS CAPTURE failed: %s.", request.count == 0 ? "0 buffers" : strerror(e)) : vformat("%s (REQBUFS CAPTURE failed: %s.)", why, strerror(e)));
 		return FAILED;
 	}
 	capture_count = MIN(request.count, MAX_CAPTURE_BUFFERS);
 	generation++;
 
 	for (uint32_t i = 0; i < capture_count; i++) {
-		struct v4l2_exportbuffer export_buffer = {};
-		export_buffer.type = CAPTURE_TYPE;
-		export_buffer.index = i;
-		export_buffer.plane = 0;
-		export_buffer.flags = O_RDWR | O_CLOEXEC;
-		if (IOCTL(VIDIOC_EXPBUF, &export_buffer) < 0) {
+		if (_export_capture(i) != OK) {
 			_fail(vformat("VIDIOC_EXPBUF on CAPTURE buffer %d failed: %s.", i, strerror(errno)));
 			return FAILED;
 		}
-		capture[i].fd = export_buffer.fd;
-		capture[i].queued = false;
-		_log_verbose(vformat("  CAPTURE[%d]: dmabuf fd %d, %d bytes.", i, export_buffer.fd, (int64_t)lseek(export_buffer.fd, 0, SEEK_END)));
 	}
 
 	uint32_t pitch = pf.plane_fmt[0].bytesperline;
@@ -1240,6 +1306,56 @@ Error V4L2Decoder::_setup_capture() {
 					pitch < luma_bytes || chroma_offset + (uint64_t)pitch * (pf.height / 2) > pf.plane_fmt[0].sizeimage ? ": DOESN'T FIT, set capture_chroma_offset from the driver's layout" : ""));
 		}
 	}
+	for (uint32_t i = 0; i < capture_count; i++) {
+		if (_queue_capture(i) != OK) {
+			_fail("QBUF CAPTURE failed.");
+			return FAILED;
+		}
+	}
+	int type = CAPTURE_TYPE;
+	if (IOCTL(VIDIOC_STREAMON, &type) < 0) {
+		const int e = errno;
+		if (e == ENOMEM && mainline_iris && capture_setups == 0 && enomem_retries < ENOMEM_RETRIES) {
+			// The room may be on its way: the buffers of the film before this one are freed some frames after it closes.
+			// This instance is finished (the driver refuses its REQBUFS from here on), so the caller starts another.
+			_log("STREAMON CAPTURE ENOMEM at the start: starting the session again once (another film's buffers may still be on their way out).");
+			return ERR_BUSY;
+		}
+		const String why = _explain_enomem("STREAMON CAPTURE", e, capture_count, pf.plane_fmt[0].sizeimage);
+		_fail(why.is_empty() ? vformat("STREAMON CAPTURE failed: %s.", strerror(e)) : vformat("%s (STREAMON CAPTURE failed: %s.)", why, strerror(e)));
+		return FAILED;
+	}
+	capture_streaming = true;
+
+	// The rest of the buffers, one at a time, until the driver has no room for another: 13 P010 buffers of 7680x3840,
+	// 10 of 8192x4096, 31 or more up to 5760x2880 (SteamOS 0.5.11). A refusal is ENOMEM and harms nothing: the kernel
+	// logs "dma alloc of size ... failed" and the session goes on with the buffers it has.
+	while (add_late && capture_count < count) {
+		struct v4l2_create_buffers create = {};
+		create.count = 1;
+		create.memory = V4L2_MEMORY_MMAP;
+		create.format = format;
+		if (IOCTL_QUIET(VIDIOC_CREATE_BUFS, &create, ENOMEM, 0) < 0 || create.count == 0) {
+			_log(vformat("the decoder has room for %d CAPTURE buffers of %d bytes, not the %d asked (CREATE_BUFS: %s).", capture_count, pf.plane_fmt[0].sizeimage, count, create.count == 0 ? "0 buffers" : strerror(errno)));
+			break;
+		}
+		if (create.index != capture_count) {
+			// Not the next index: this client's buffer table is by index. Leave the buffer unused.
+			_log(vformat("WARNING: CREATE_BUFS gave CAPTURE buffer %d, expected %d; staying with %d buffers.", create.index, capture_count, capture_count));
+			break;
+		}
+		if (_export_capture(capture_count) != OK) {
+			_log(vformat("WARNING: VIDIOC_EXPBUF on the added CAPTURE buffer %d failed; staying with %d buffers.", capture_count, capture_count));
+			break;
+		}
+		capture_count++;
+		if (_queue_capture(capture_count - 1) != OK) {
+			_fail("QBUF of an added CAPTURE buffer failed.");
+			return FAILED;
+		}
+	}
+
+	// Published only now, with every buffer: the consumer imports a generation when its first picture arrives.
 	{
 		MutexLock lock(mutex);
 		layout.generation = generation;
@@ -1260,25 +1376,11 @@ Error V4L2Decoder::_setup_capture() {
 		}
 		layout_valid = true;
 	}
-
-	for (uint32_t i = 0; i < capture_count; i++) {
-		if (_queue_capture(i) != OK) {
-			_fail("QBUF CAPTURE failed.");
-			return FAILED;
-		}
-	}
-	int type = CAPTURE_TYPE;
-	if (IOCTL(VIDIOC_STREAMON, &type) < 0) {
-		_explain_enomem("STREAMON CAPTURE");
-		_fail(vformat("STREAMON CAPTURE failed: %s.", strerror(errno)));
-		return FAILED;
-	}
-	capture_streaming = true;
 	capture_configured = true;
 	capture_setups++;
-	_log(vformat("CAPTURE generation %d: %s %dx%d, pitch %d, chroma at %d, sizeimage %d, visible %dx%d+%d+%d, %d buffers (asked %d, MIN_BUFFERS_FOR_CAPTURE %d); setup took %.1f ms.",
+	_log(vformat("CAPTURE generation %d: %s %dx%d, pitch %d, chroma at %d, sizeimage %d, visible %dx%d+%d+%d, %d buffers (asked %d, MIN_BUFFERS_FOR_CAPTURE %d%s); setup took %.1f ms.",
 			generation, _fourcc_to_string(pf.pixelformat), pf.width, pf.height, pitch, chroma_offset, pf.plane_fmt[0].sizeimage, visible.size.x, visible.size.y, visible.position.x, visible.position.y,
-			capture_count, count, capture_min, (_now() - t_start) * 1e3));
+			capture_count, count, capture_min, add_late ? vformat(", %d of them added after STREAMON", capture_count - MIN(capture_count, (uint32_t)request.count)) : String(), (_now() - t_start) * 1e3));
 	return OK;
 }
 
@@ -1581,7 +1683,18 @@ void V4L2Decoder::_run() {
 		if (need_setup) {
 			need_setup = false;
 			_rate_reset(); // A no-op unless >= 30 access units were fed before SOURCE_CHANGE.
-			if (_setup_capture() != OK) {
+			const Error setup_err = _setup_capture();
+			if (setup_err == ERR_BUSY) {
+				// No room in the decoder yet (see _setup_capture()). The restart closes the device and waits out
+				// DEVICE_REOPEN_USEC before it opens it again, which is the time the room needs.
+				enomem_retries++;
+				if (_restart_after_reconfig() != OK) {
+					break;
+				}
+				last_progress = _now();
+				continue;
+			}
+			if (setup_err != OK) {
 				break;
 			}
 			_set_state(STATE_DECODING);
@@ -1861,6 +1974,7 @@ Error V4L2Decoder::_start_worker() {
 	output_size = Size2i(stream_sps.width, stream_sps.height);
 	output_count = output_in_driver = 0;
 	capture_count = capture_in_driver = capture_setups = 0;
+	enomem_retries = 0;
 	data_offset_logged = false;
 	generation = 0;
 	serial = source.is_valid() ? source->get_serial() : 0;

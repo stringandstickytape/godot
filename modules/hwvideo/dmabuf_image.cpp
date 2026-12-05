@@ -1820,8 +1820,14 @@ void DmabufImage::free_image() {
 	_process_pending_frees();
 }
 
-// Called from every import, acquire, release and free, which a decoder does every frame. No per-frame hook into the
-// RenderingServer is needed, so nothing of ours runs during engine shutdown.
+bool DmabufImage::has_pending_frees() {
+	MutexLock lock(pending_frees_mutex);
+	return !pending_frees.is_empty();
+}
+
+// Called from every import, acquire, release and free, which a decoder does every frame, and by HWVideoTexture while
+// anything waits (process_pending_frees()). No per-frame hook into the RenderingServer is needed, so nothing of ours runs
+// during engine shutdown.
 void DmabufImage::_process_pending_frees() {
 	RenderingDevice *rd = RenderingDevice::get_singleton();
 	if (rd == nullptr) {

@@ -189,6 +189,7 @@ private:
 
 	Error _import_generation(uint32_t p_generation);
 	void _release_generation(Array &r_free);
+	static void _kick_pending_frees();
 	void _free_buffer(Buffer &p_buffer, Array &r_free);
 	void _show(const ReadyFrame &p_frame, uint64_t p_frames_drawn);
 	void _discard_ready(uint32_t p_count, bool p_skipped);

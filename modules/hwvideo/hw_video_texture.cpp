@@ -592,7 +592,17 @@ bool HWVideoTexture::_check_seek() {
 	return true;
 }
 
+// The decoder buffers of a film that has closed are freed a few frames after the close, and only when something asks
+// (DmabufImage::process_pending_frees()). Until then they fill the decoder's address space, and on the mainline-style
+// iris driver the next 8K film is refused at STREAMON (measured 2026-12-05: every 8K film after the first).
+void HWVideoTexture::_kick_pending_frees() {
+	if (DmabufImage::has_pending_frees() && RS::get_singleton() != nullptr) {
+		RS::get_singleton()->call_on_render_thread(callable_mp_static(&DmabufImage::process_pending_frees));
+	}
+}
+
 void HWVideoTexture::update(double p_delta, double p_master_clock) {
+	_kick_pending_frees();
 	if (software) {
 		_update_software(p_delta, p_master_clock);
 		_check_next();
@@ -1006,6 +1016,7 @@ Error HWVideoTexture::open(const String &p_path, const String &p_codec, double p
 
 Error HWVideoTexture::open_source(const Ref<MediaSource> &p_source) {
 	close();
+	_kick_pending_frees(); // Another film's buffers, if their frames are done: before this film's decoder starts.
 	ERR_FAIL_COND_V_MSG(p_source.is_null() || !p_source->is_open(), ERR_INVALID_PARAMETER, "HWVideoTexture: the MediaSource isn't open.");
 	last_error = String();
 	failed_generation = UINT32_MAX;

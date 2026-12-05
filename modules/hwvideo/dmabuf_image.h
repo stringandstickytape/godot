@@ -125,6 +125,12 @@ protected:
 
 public:
 	static void flush_pending_frees();
+	// Images freed with free_image() whose frames are not done yet. process_pending_frees() (render thread) frees the
+	// ones that are. HWVideoTexture asks every frame while any wait: the decoder buffers of a closed film must not stay
+	// until the next film's first import, because the decoder may not be able to start that film beside them
+	// (V4L2Decoder::mainline_iris).
+	static bool has_pending_frees();
+	static void process_pending_frees() { _process_pending_frees(); }
 
 	Error import_nv12(int p_fd, int p_width, int p_height, int64_t p_drm_modifier, const PackedInt64Array &p_plane_offsets, const PackedInt64Array &p_plane_pitches);
 	// P010 (16-bit samples, 10 valid bits at the top) as G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16; the plane textures are R16 and R16G16.
