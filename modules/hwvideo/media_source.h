@@ -128,6 +128,7 @@ public:
 		double projection_roll = 0.0;
 		double projection_bounds[4] = {}; // Equirectangular crop: left, top, right, bottom, as fractions of the full sphere.
 		AnnexBSplitter::SPSInfo sps; // H.264/HEVC: the first SPS (coded size, cropped size, bit depth).
+		PackedByteArray av1_config; // AV1: the container's configuration OBUs (the sequence header), if it has any.
 		// HDR10 static metadata (SMPTE ST 2086, CTA-861.3): from the container, or else from the SEI of the first keyframe
 		// (most rips carry it only there).
 		bool mastering_primaries = false;

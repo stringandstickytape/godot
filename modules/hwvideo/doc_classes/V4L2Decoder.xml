@@ -37,7 +37,7 @@
 		<method name="get_stats" qualifiers="const">
 			<return type="Dictionary" />
 			<description>
-				Returns counters: [code]frames_decoded[/code], [code]frames_error[/code], [code]aus_queued[/code], [code]aus_skipped[/code], [code]queued_rate[/code] (the driver's estimate of the input rate), [code]latency_avg_ms[/code] and [code]latency_max_ms[/code] (OUTPUT QBUF to CAPTURE DQBUF), [code]source_changes[/code], [code]restarts[/code], the buffer counts, [code]state_name[/code], [code]last_error[/code], [code]codec[/code], [code]format_error[/code] and [code]decoder_fault[/code].
+				Returns counters: [code]frames_decoded[/code], [code]frames_error[/code], [code]aus_queued[/code], [code]aus_skipped[/code], [code]queued_rate[/code] (the driver's estimate of the input rate), [code]latency_avg_ms[/code] and [code]latency_max_ms[/code] (OUTPUT QBUF to CAPTURE DQBUF), [code]source_changes[/code], [code]restarts[/code], the buffer counts, [code]state_name[/code], [code]last_error[/code], [code]codec[/code], [code]format_error[/code] and [code]decoder_fault[/code]. For AV1 (see [method is_av1]) also [code]av1_hidden_frames[/code], [code]av1_failed[/code], [code]av1_replays[/code], [code]av1_repeats_dropped[/code] (pictures that came out a second time after the units went in again, and were dropped) and [code]av1_pictures_out[/code] (pictures given out).
 			</description>
 		</method>
 		<method name="get_stream_info" qualifiers="const">
@@ -110,6 +110,19 @@
 			<return type="bool" />
 			<description>
 				Whether this session decodes VP9 from a [MediaSource].
+			</description>
+		</method>
+		<method name="is_av1" qualifiers="const">
+			<return type="bool" />
+			<description>
+				[code]true[/code] while the stream opened with [method open_source] is AV1. One temporal unit goes into each OUTPUT buffer as the container has it, [code]AV01[/code] on OUTPUT; there is no flush after a seek. The decoder gives a frame that isn't shown back as an empty buffer flagged as an error with no frame type ([code]av1_hidden_frames[/code] in [method get_stats]), and a picture it failed on as one with a frame type ([code]av1_failed[/code]). The Frame's firmware fails on the first keyframe of some sessions; the units since the keyframe (up to 64) then go in again ([code]av1_replays[/code]) and the pictures given out before are dropped. 8 failed pictures in a row that this doesn't cure stop the session with [method is_decoder_fault] [code]true[/code]. For tests, [code]HWVIDEO_AV1_FAIL_AT=N[/code] in the environment treats picture N of each session, and those after it up to the next keyframe picture, as failed.
+			</description>
+		</method>
+		<method name="is_av1_available" qualifiers="static">
+			<return type="bool" />
+			<param index="0" name="device_path" type="String" default="&quot;/dev/video-dec0&quot;" />
+			<description>
+				Whether the decoder lists AV1 among its coded formats (the driver of SteamOS 0.5.10 and later does). A session learns it when it opens the device; before the first session of a run this takes one look at the idle device. Without it AV1 decodes in software ([code]hw_unsupported_reason[/code] of [method MediaSource.get_video_info] says so). [code]HWVIDEO_HW_AV1=0[/code] in the environment sends AV1 to software anyway.
 			</description>
 		</method>
 		<method name="is_vp9_session_live" qualifiers="static">

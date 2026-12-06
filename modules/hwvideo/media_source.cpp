@@ -32,6 +32,7 @@
 
 #include "dmabuf_image.h"
 #include "software_video_decoder.h"
+#include "v4l2_decoder.h"
 
 #include "audio_stream_media.h"
 #include "audio_tempo.h"
@@ -2046,6 +2047,15 @@ Error MediaSource::open(const String &p_path) {
 				break;
 			case AV_CODEC_ID_AV1:
 				video.codec = VIDEO_CODEC_AV1;
+				// The configuration OBUs: behind the 4 bytes of an av1C record (Matroska, MP4; its first bit is set), or bare.
+				video.av1_config.clear();
+				if (par->extradata_size > 4 && (par->extradata[0] & 0x80)) {
+					video.av1_config.resize(par->extradata_size - 4);
+					memcpy(video.av1_config.ptrw(), par->extradata + 4, par->extradata_size - 4);
+				} else if (par->extradata_size > 0 && !(par->extradata[0] & 0x80)) {
+					video.av1_config.resize(par->extradata_size);
+					memcpy(video.av1_config.ptrw(), par->extradata, par->extradata_size);
+				}
 				break;
 			default:
 				video.codec = VIDEO_CODEC_OTHER;
@@ -2405,7 +2415,17 @@ String MediaSource::get_hw_unsupported_reason(const VideoInfo &p_info, bool p_al
 			}
 			break;
 		case VIDEO_CODEC_AV1:
-			return "AV1 video can't be decoded in hardware: this SteamOS kernel doesn't expose the AV1 decoder.";
+			// The decoder driver of SteamOS 0.5.10 and later has AV1: the Main profile (4:2:0, 8 and 10 bits).
+			if (OS::get_singleton()->get_environment("HWVIDEO_HW_AV1") == "0") {
+				return "Hardware AV1 decode is off (HWVIDEO_HW_AV1=0).";
+			}
+			if (!V4L2Decoder::is_av1_available()) {
+				return "AV1 video can't be decoded in hardware: this SteamOS kernel doesn't expose the AV1 decoder.";
+			}
+			if ((!p_info.profile.is_empty() && p_info.profile != "Main") || p_info.pixel_format.contains("422") || p_info.pixel_format.contains("444") || p_info.pixel_format.contains("440") || p_info.pixel_format.begins_with("gray")) {
+				return vformat("AV1 %s (%s) can't be decoded in hardware (the Main profile in 4:2:0 only).", p_info.profile.is_empty() ? String("in this form") : p_info.profile, p_info.pixel_format);
+			}
+			break;
 		default:
 			return vformat("%s video can't be decoded in hardware (the Frame decodes H.264, HEVC and VP9).", get_codec_display_name(p_info));
 	}

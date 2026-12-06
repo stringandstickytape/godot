@@ -1106,6 +1106,8 @@ Error HWVideoTexture::open_source(const Ref<MediaSource> &p_source) {
 		source.unref();
 	} else if (info.codec == MediaSource::VIDEO_CODEC_VP9) {
 		print_line(vformat("HWVideoTexture: hardware decode (VP9 %s, %d-bit%s): the one hardware VP9 session of this process.", info.profile, MAX(info.bit_depth, 8), q10c ? ", Q10C through a YCbCr sampler" : ""));
+	} else if (info.codec == MediaSource::VIDEO_CODEC_AV1) {
+		print_line(vformat("HWVideoTexture: hardware decode (AV1 %s, %d-bit%s).", info.profile, MAX(info.bit_depth, 8), q10c ? ", Q10C through a YCbCr sampler" : ""));
 	} else if (q10c) {
 		print_line("HWVideoTexture: hardware decode, 10-bit as Q10C through a YCbCr sampler (no P010).");
 	}

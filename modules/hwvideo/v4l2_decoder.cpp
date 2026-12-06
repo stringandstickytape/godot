@@ -62,6 +62,9 @@ extern "C" {
 #ifndef V4L2_PIX_FMT_P010
 #define V4L2_PIX_FMT_P010 v4l2_fourcc('P', '0', '1', '0')
 #endif
+#ifndef V4L2_PIX_FMT_AV1
+#define V4L2_PIX_FMT_AV1 v4l2_fourcc('A', 'V', '0', '1')
+#endif
 #ifndef V4L2_PIX_FMT_VP9
 #define V4L2_PIX_FMT_VP9 v4l2_fourcc('V', 'P', '9', '0')
 #endif
@@ -79,6 +82,7 @@ Mutex V4L2Decoder::device_close_mutex;
 uint64_t V4L2Decoder::device_close_usec = 0;
 Mutex V4L2Decoder::p010_mutex;
 int V4L2Decoder::p010_state = -1;
+int V4L2Decoder::av1_state = -1;
 String V4L2Decoder::p010_formats;
 Mutex V4L2Decoder::vp9_mutex;
 const V4L2Decoder *V4L2Decoder::vp9_owner = nullptr;
@@ -168,9 +172,142 @@ void V4L2Decoder::_fail_decoder(const String &p_message) {
 	_fail(p_message);
 }
 
+// AV1: whether the unit has a sequence header OBU (type 1) of its own. The OBUs carry their sizes, as Matroska and MP4
+// require of all but the last one of a unit.
+static bool _av1_has_sequence_header(const uint8_t *p_data, uint64_t p_size) {
+	uint64_t at = 0;
+	while (at < p_size) {
+		const uint8_t header = p_data[at];
+		if (header & 0x80) {
+			return false; // Not an OBU.
+		}
+		if (((header >> 3) & 15) == 1) {
+			return true;
+		}
+		if (!(header & 2)) {
+			return false; // No size: the last one.
+		}
+		at += 1 + ((header >> 2) & 1);
+		uint64_t size = 0;
+		for (uint32_t shift = 0; shift < 56; shift += 7) {
+			if (at >= p_size) {
+				return false;
+			}
+			const uint8_t byte = p_data[at++];
+			size |= (uint64_t)(byte & 0x7f) << shift;
+			if (!(byte & 0x80)) {
+				break;
+			}
+		}
+		at += size;
+	}
+	return false;
+}
+
+void V4L2Decoder::_reset_av1_replay() {
+	av1_replay.clear();
+	av1_replay_bytes = 0;
+	av1_replay_open = false;
+	av1_replay_next = 0;
+	av1_replay_tries = 0;
+	av1_awaiting_key = false;
+	av1_skipping = false;
+	av1_replay_end_pts = 0.0;
+	av1_newest_out = -1e18;
+	av1_hidden_run = 0;
+}
+
+// Keeps a unit that has just gone to the decoder, so that it can go in again (AV1_REPLAY_PACKETS). A keyframe starts the
+// list; past its limits the list is dropped, and a failure from there on is the decoder's to report.
+void V4L2Decoder::_keep_av1_unit(const uint8_t *p_data, uint64_t p_size, double p_pts, bool p_keyframe) {
+	if (p_keyframe) {
+		av1_replay.clear();
+		av1_replay_bytes = 0;
+		av1_replay_tries = 0;
+		av1_replay_open = true;
+	} else if (!av1_replay_open) {
+		return;
+	}
+	if (av1_replay.size() >= AV1_REPLAY_PACKETS || av1_replay_bytes + p_size > AV1_REPLAY_BYTES) {
+		av1_replay.clear();
+		av1_replay_bytes = 0;
+		av1_replay_open = false;
+		av1_replay_next = 0;
+		return;
+	}
+	const uint32_t index = av1_replay.size();
+	av1_replay.resize(index + 1);
+	av1_replay[index].data.resize(p_size);
+	memcpy(av1_replay[index].data.ptr(), p_data, p_size);
+	av1_replay[index].pts = p_pts;
+	av1_replay_bytes += p_size;
+	av1_replay_next = av1_replay.size();
+}
+
+// Queues the next kept unit into OUTPUT buffer p_index again. 1: queued, -1: error.
+int V4L2Decoder::_queue_av1_replay(uint32_t p_index) {
+	const AV1Unit &unit = av1_replay[av1_replay_next++];
+	const uint64_t size = MIN((uint64_t)unit.data.size(), (uint64_t)output[p_index].length); // It fitted the first time.
+	memcpy(output[p_index].map, unit.data.ptr(), size);
+	queue_pts[seq % QUEUE_RING] = unit.pts;
+	return _qbuf_output(p_index, size);
+}
+
+// The decoder failed on a picture (an ERROR buffer with a frame type). True if the units since the keyframe go in again
+// for it, or are on their way already: it then doesn't count as an error.
+bool V4L2Decoder::_av1_picture_failed(bool p_keyframe) {
+	wstats.av1_failed++;
+	if (av1_awaiting_key && !p_keyframe) {
+		return true; // A picture behind the failed one, fed before the units went in again.
+	}
+	av1_awaiting_key = false;
+	if (!av1_replay_open || av1_replay.is_empty() || av1_replay_tries >= AV1_REPLAY_TRIES || stop_sent || pending_reconfig) {
+		return false;
+	}
+	av1_replay_tries++;
+	av1_replay_next = 0;
+	av1_awaiting_key = true;
+	av1_skipping = true;
+	av1_replay_end_pts = av1_replay[av1_replay.size() - 1].pts;
+	error_run = 0;
+	wstats.av1_replays++;
+	if (wstats.av1_replays <= 5) {
+		_log(vformat("AV1: the decoder failed on a %s; the %d unit(s) since the keyframe at %.3f s go in again (try %d of %d for this keyframe).", p_keyframe ? "keyframe" : "picture", av1_replay.size(),
+				av1_replay[0].pts, av1_replay_tries, AV1_REPLAY_TRIES));
+	}
+	return true;
+}
+
+// A decoded AV1 picture. True if it is dropped: it was given out before the units went in again.
+bool V4L2Decoder::_av1_picture_out(double p_time, bool p_keyframe, bool p_current) {
+	av1_hidden_run = 0;
+	if (p_keyframe) {
+		av1_awaiting_key = false;
+	}
+	if (!p_current) {
+		return false; // From before a seek: the consumer drops it by its serial.
+	}
+	if (av1_skipping) {
+		if (p_time <= av1_newest_out) {
+			wstats.av1_repeats_dropped++;
+			return true;
+		}
+		if (!_av1_replaying() && p_time >= av1_replay_end_pts) {
+			av1_skipping = false;
+		}
+	}
+	av1_newest_out = MAX(av1_newest_out, p_time);
+	wstats.av1_pictures_out++;
+	return false;
+}
+
 // VP9 only: true (and state error) when the decoder looks broken. The firmware crash of two VP9 sessions showed as
 // DQBUF EINVAL on both; a wedged firmware also shows as input taken and nothing coming out.
 bool V4L2Decoder::_check_vp9_faults(double p_now) {
+	if (av1 && error_run >= AV1_ERROR_RUN) {
+		_fail_decoder(vformat("AV1 decoder fault: the decoder failed on %d pictures in a row, and feeding the units since the keyframe again did not cure it. Stopping the hardware session.", error_run));
+		return true;
+	}
 	if (!vp9) {
 		return false;
 	}
@@ -358,6 +495,7 @@ Error V4L2Decoder::_setup_output() {
 
 	// Which driver: see mainline_iris.
 	mainline_iris = false;
+	bool lists_av1 = false;
 	for (uint32_t i = 0;; i++) {
 		struct v4l2_fmtdesc description = {};
 		description.index = i;
@@ -367,9 +505,10 @@ Error V4L2Decoder::_setup_output() {
 		}
 		if (description.pixelformat == codec_fourcc) {
 			mainline_iris = (description.flags & V4L2_FMT_FLAG_DYN_RESOLUTION) != 0;
-			break;
 		}
+		lists_av1 = lists_av1 || description.pixelformat == V4L2_PIX_FMT_AV1;
 	}
+	_note_av1_offered(lists_av1);
 	// A large stream starts under a smaller size on that driver; the decoder reports the real one with the source change,
 	// before any CAPTURE buffer exists. output_size stays the stream's.
 	Size2i declared = output_size;
@@ -511,6 +650,7 @@ Error V4L2Decoder::_restart_session_source(const char *p_why) {
 	}
 	dqbuf_failures = error_run = fed_since_frame = 0;
 	t_unanswered = 0.0;
+	_reset_av1_replay();
 	need_setup = false;
 	pending_reconfig = false;
 	got_last = false;
@@ -793,10 +933,11 @@ bool V4L2Decoder::_hold_source_packet() {
 			serial = held.serial;
 			media_index = 0;
 			_begin_epoch(serial, 0);
-			if (vp9) {
-				// A VP9 keyframe resets every reference and VP9 holds no pictures for reordering: nothing to flush.
+			if (vp9 || av1) {
+				// A VP9 or AV1 keyframe resets every reference, and neither holds pictures for reordering: nothing to flush.
 				eos_pending = false;
-				_log(vformat("seek (serial %d): first VP9 packet at %.3f s, %s%s; no flush needed.", serial, held.pts, held.keyframe ? "keyframe" : "NOT a keyframe",
+				_reset_av1_replay();
+				_log(vformat("seek (serial %d): first %s packet at %.3f s, %s%s; no flush needed.", serial, vp9 ? "VP9" : "AV1", held.pts, held.keyframe ? "keyframe" : "NOT a keyframe",
 						held.sps_width ? vformat(" %dx%d", held.sps_width, held.sps_height) : String()));
 				return true;
 			}
@@ -835,7 +976,13 @@ int V4L2Decoder::_queue_source_packet(uint32_t p_index) {
 		wstats.eos_inserted++;
 		return _qbuf_output(p_index, eos_size);
 	}
-	const uint32_t prefix = eos_pending ? eos_size : 0;
+	const uint8_t *front = eos;
+	uint32_t prefix = eos_pending ? eos_size : 0;
+	if (av1) {
+		// A keyframe with no sequence header of its own gets the container's in front (most have their own).
+		front = av1_config.ptr();
+		prefix = held.keyframe && !av1_config.is_empty() && !_av1_has_sequence_header(held.data, held.size) ? (uint32_t)av1_config.size() : 0;
+	}
 	eos_pending = false;
 
 	RecentAU &recent_au = recent[recent_count % RECENT_AUS];
@@ -858,12 +1005,18 @@ int V4L2Decoder::_queue_source_packet(uint32_t p_index) {
 	if (held.size + prefix > output[p_index].length) {
 		_log(vformat("access unit at %.3f s (%d bytes) doesn't fit an OUTPUT buffer (%d bytes); skipped. Set output_buffer_size.", held.pts, held.size, output[p_index].length));
 		wstats.aus_skipped++;
+		if (av1) {
+			_reset_av1_replay(); // The units kept are no longer the whole run since the keyframe.
+		}
 	} else {
 		if (prefix) {
-			memcpy(output[p_index].map, eos, prefix);
-			wstats.eos_inserted++;
+			memcpy(output[p_index].map, front, prefix);
+			wstats.eos_inserted += av1 ? 0 : 1;
 		}
 		memcpy((uint8_t *)output[p_index].map + prefix, held.data, held.size);
+		if (av1) {
+			_keep_av1_unit((const uint8_t *)output[p_index].map, held.size + prefix, held.pts, held.keyframe);
+		}
 		queue_pts[seq % QUEUE_RING] = held.pts;
 		r = _qbuf_output(p_index, held.size + prefix);
 	}
@@ -880,9 +1033,22 @@ int V4L2Decoder::_queue_source_packet(uint32_t p_index) {
 // waits for that picture, so nothing would ever move (a 1 fps H.264 file stayed black).
 int V4L2Decoder::_queue_input() {
 	int queued = 0;
-	while (!input_done && !pending_reconfig && !exit_requested.is_set()) {
+	while ((!input_done || _av1_replaying()) && !pending_reconfig && !exit_requested.is_set()) {
 		if (output_count > 1 && output_in_driver + 1 >= output_count) {
 			break;
+		}
+		if (_av1_replaying()) {
+			// The units since the keyframe again, in front of anything new (AV1_REPLAY_PACKETS).
+			const int index = _free_output_buffer();
+			if (index < 0) {
+				break;
+			}
+			const int r = _queue_av1_replay((uint32_t)index);
+			if (r < 0) {
+				return -1;
+			}
+			queued += r;
+			continue;
 		}
 		if (source.is_valid()) {
 			if (!_hold_source_packet()) {
@@ -1013,7 +1179,7 @@ int V4L2Decoder::_dequeue_output() {
 		}
 		if (buffer.flags & V4L2_BUF_FLAG_ERROR) {
 			wstats.output_errors++;
-			error_run++;
+			error_run += av1 ? 0 : 1; // AV1: the CAPTURE side tells failed pictures from frames that aren't shown.
 		}
 		count++;
 	}
@@ -1123,9 +1289,9 @@ Error V4L2Decoder::_setup_capture() {
 		}
 	}
 	if (is_10bit && capture_setups == 0) {
-		_log(vformat("CAPTURE formats offered for this %d-bit %s stream: %s.", bit_depth, vp9 ? "VP9" : (codec == AnnexBSplitter::CODEC_H264 ? "H.264" : "HEVC"), offered));
-	} else if (vp9 && capture_setups == 0) {
-		_log(vformat("CAPTURE formats offered for this VP9 stream: %s.", offered));
+		_log(vformat("CAPTURE formats offered for this %d-bit %s stream: %s.", bit_depth, vp9 ? "VP9" : (av1 ? "AV1" : (codec == AnnexBSplitter::CODEC_H264 ? "H.264" : "HEVC")), offered));
+	} else if ((vp9 || av1) && capture_setups == 0) {
+		_log(vformat("CAPTURE formats offered for this %s stream: %s.", vp9 ? "VP9" : "AV1", offered));
 	}
 
 	if (offers_p010 && is_10bit && is_p010_forced_off()) {
@@ -1507,9 +1673,18 @@ int V4L2Decoder::_dequeue_capture() {
 		const uint64_t usec = (uint64_t)buffer.timestamp.tv_sec * 1000000u + (uint64_t)buffer.timestamp.tv_usec;
 		const uint64_t frame_seq = _seq_for_timestamp(usec);
 		bool keep = false;
-		if (buffer.flags & V4L2_BUF_FLAG_ERROR) {
+		const bool av1_hidden = av1 && (buffer.flags & V4L2_BUF_FLAG_ERROR) && !(buffer.flags & (V4L2_BUF_FLAG_KEYFRAME | V4L2_BUF_FLAG_PFRAME | V4L2_BUF_FLAG_BFRAME));
+		if (av1_hidden) {
+			// A frame of the unit that isn't shown (an alternate reference): no picture, and nothing wrong.
+			wstats.av1_hidden_frames++;
+			if (++av1_hidden_run > AV1_HIDDEN_RUN) {
+				error_run++;
+			}
+		} else if (buffer.flags & V4L2_BUF_FLAG_ERROR) {
 			wstats.frames_error++;
-			error_run++;
+			if (!av1 || !_av1_picture_failed(buffer.flags & V4L2_BUF_FLAG_KEYFRAME)) {
+				error_run++;
+			}
 			fed_since_frame = 0; // The decoder answered, if badly (error_run judges that).
 			t_unanswered = 0.0;
 			Epoch *epoch = _find_epoch(frame_seq);
@@ -1542,8 +1717,27 @@ int V4L2Decoder::_dequeue_capture() {
 				}
 				epoch->frames++;
 			}
-			frames.push_back(frame);
-			keep = true;
+			bool test_failed = false;
+			if (av1 && av1_test_fail_at > 0) {
+				// HWVIDEO_AV1_FAIL_AT: see av1_test_fail_at.
+				const bool keyframe = buffer.flags & V4L2_BUF_FLAG_KEYFRAME;
+				av1_test_pictures++;
+				if (av1_test_pictures == av1_test_fail_at) {
+					av1_test_failing = true;
+					test_failed = true;
+				} else if (av1_test_failing && keyframe) {
+					av1_test_failing = false;
+				} else if (av1_test_failing) {
+					test_failed = true;
+				}
+				// (A real failed picture is an ERROR buffer, which doesn't reset error_run as this picture did above.)
+				av1_test_run = test_failed && !_av1_picture_failed(keyframe) ? av1_test_run + 1 : 0;
+				error_run = av1_test_run;
+			}
+			if (!test_failed && (!av1 || !_av1_picture_out(frame.time, buffer.flags & V4L2_BUF_FLAG_KEYFRAME, epoch != nullptr && epoch->serial == serial))) {
+				frames.push_back(frame);
+				keep = true;
+			}
 			if (queue_seq[frame_seq % QUEUE_RING] == frame_seq && frame_seq < seq) {
 				const double latency = now - queue_time[frame_seq % QUEUE_RING];
 				wstats.latency_sum += latency;
@@ -1760,7 +1954,7 @@ void V4L2Decoder::_run() {
 			break;
 		}
 		progress += queued;
-		if (input_done && capture_streaming && !pending_reconfig && !stop_sent && !stop_failed) {
+		if (input_done && !_av1_replaying() && capture_streaming && !pending_reconfig && !stop_sent && !stop_failed) {
 			_send_stop();
 		}
 		if (!ended && ((stop_sent && got_last) || (stop_sent && eos_events && now - t_eos > 1.0) || (stop_failed && output_in_driver == 0 && now - last_progress > 1.0))) {
@@ -1871,6 +2065,7 @@ Error V4L2Decoder::open(const String &p_path, const String &p_codec, double p_fp
 	fps = p_fps;
 	source.unref();
 	vp9 = false;
+	av1 = false;
 
 	{
 		MutexLock lock(mutex);
@@ -1925,8 +2120,8 @@ Error V4L2Decoder::open_source(const Ref<MediaSource> &p_source) {
 		_fail(vformat("%s has no video stream.", path));
 		return ERR_INVALID_DATA;
 	}
-	// Refuse what can't be shown before the device is opened: AV1, 10-bit (unless P010 is offered), 4:2:2, VP9 profiles
-	// 1 and 3.
+	// Refuse what can't be shown before the device is opened: AV1 where the driver has none, 10-bit (unless P010 is
+	// offered), 4:2:2, VP9 profiles 1 and 3.
 	const bool ten_bit = MAX(info.bit_depth, (int)info.sps.bit_depth) > 8;
 	const String reason = MediaSource::get_hw_unsupported_reason(info, experimental_10bit || q10c_ycbcr || (ten_bit && is_p010_available(device_path)));
 	if (!reason.is_empty()) {
@@ -1934,7 +2129,9 @@ Error V4L2Decoder::open_source(const Ref<MediaSource> &p_source) {
 		return ERR_UNAVAILABLE;
 	}
 	vp9 = info.codec == MediaSource::VIDEO_CODEC_VP9;
-	if (vp9) {
+	av1 = info.codec == MediaSource::VIDEO_CODEC_AV1;
+	av1_config = av1 ? info.av1_config : PackedByteArray();
+	if (vp9 || av1) {
 		// No SPS: the container's frame size is the OUTPUT format's (a hint: the driver reports the real one at
 		// SOURCE_CHANGE, from the first keyframe's header), its pixel format the bit depth.
 		stream_sps = AnnexBSplitter::SPSInfo();
@@ -1949,15 +2146,17 @@ Error V4L2Decoder::open_source(const Ref<MediaSource> &p_source) {
 			stream_sps.height = 1088;
 		}
 		MutexLock lock(vp9_mutex);
-		if (!vp9_disabled_reason.is_empty()) {
+		if (vp9 && !vp9_disabled_reason.is_empty()) {
 			_fail(vp9_disabled_reason);
 			return ERR_UNAVAILABLE;
 		}
-		if (vp9_owner != nullptr && vp9_owner != this) {
+		if (vp9 && vp9_owner != nullptr && vp9_owner != this) {
 			_fail("Another video is decoding VP9 in hardware: two VP9 sessions at once crash the decoder firmware (SteamOS #2865), so only one is opened.");
 			return ERR_BUSY;
 		}
-		vp9_owner = this;
+		if (vp9) {
+			vp9_owner = this;
+		}
 	} else {
 		if (!info.sps.valid) {
 			_fail(vformat("%s: no SPS found for the %s stream, so the coded size is unknown.", path, info.codec_name));
@@ -1972,7 +2171,7 @@ Error V4L2Decoder::open_source(const Ref<MediaSource> &p_source) {
 	if (loop) {
 		_log("loop is ignored with a MediaSource; seek to 0 at the end instead.");
 	}
-	_log(vformat("%s: %s %dx%d (display %dx%d), %d-bit, %.3f fps, from a MediaSource (frame times from PTS)%s.", path, vp9 ? "VP9 " + info.profile : String(codec == AnnexBSplitter::CODEC_H264 ? "H.264" : "HEVC"),
+	_log(vformat("%s: %s %dx%d (display %dx%d), %d-bit, %.3f fps, from a MediaSource (frame times from PTS)%s.", path, vp9 ? "VP9 " + info.profile : (av1 ? "AV1 " + info.profile : String(codec == AnnexBSplitter::CODEC_H264 ? "H.264" : "HEVC")),
 			stream_sps.width, stream_sps.height, stream_sps.display_width, stream_sps.display_height, stream_sps.bit_depth, fps, vp9 ? "; the one hardware VP9 session" : ""));
 	const Error err = _start_worker();
 	if (err != OK) {
@@ -1985,7 +2184,7 @@ Error V4L2Decoder::open_source(const Ref<MediaSource> &p_source) {
 
 // Resets the worker state, opens the device (so a missing decoder fails here, synchronously) and starts the worker.
 Error V4L2Decoder::_start_worker() {
-	codec_fourcc = vp9 ? V4L2_PIX_FMT_VP9 : (codec == AnnexBSplitter::CODEC_H264 ? V4L2_PIX_FMT_H264 : V4L2_PIX_FMT_HEVC);
+	codec_fourcc = vp9 ? V4L2_PIX_FMT_VP9 : (av1 ? V4L2_PIX_FMT_AV1 : (codec == AnnexBSplitter::CODEC_H264 ? V4L2_PIX_FMT_H264 : V4L2_PIX_FMT_HEVC));
 	const CharString capture_name = capture_format.utf8();
 	capture_fourcc = capture_name.length() == 4 ? v4l2_fourcc(capture_name[0], capture_name[1], capture_name[2], capture_name[3]) : 0;
 
@@ -2018,6 +2217,17 @@ Error V4L2Decoder::_start_worker() {
 	_begin_epoch(serial, 0);
 	have_held = false;
 	_drop_vp9_parts();
+	_reset_av1_replay();
+	av1_test_fail_at = 0;
+	av1_test_pictures = 0;
+	av1_test_failing = false;
+	if (av1) {
+		av1_replay.reserve(AV1_REPLAY_PACKETS);
+		av1_test_fail_at = (uint64_t)MAX(OS::get_singleton()->get_environment("HWVIDEO_AV1_FAIL_AT").to_int(), (int64_t)0);
+		if (av1_test_fail_at > 0) {
+			_log(vformat("HWVIDEO_AV1_FAIL_AT=%d: picture %d of this session is treated as failed (a test).", av1_test_fail_at, av1_test_fail_at));
+		}
+	}
 	eos_pending = false;
 	input_time = 0.0;
 	last_sps_size = Size2i(stream_sps.width, stream_sps.height);
@@ -2056,6 +2266,10 @@ void V4L2Decoder::close() {
 	_release_vp9(); // After the device is closed: the next VP9 session may open now.
 	if (source.is_valid() && vp9) {
 		_log_vp9_split_summary();
+	}
+	if (source.is_valid() && av1 && wstats.aus_queued > 0) {
+		_log(vformat("AV1: %d units fed, %d pictures given out; %d frames not shown; the decoder failed on %d picture(s), the units since a keyframe went in again %d time(s), and %d repeated picture(s) were dropped.",
+				wstats.aus_queued, wstats.av1_pictures_out, wstats.av1_hidden_frames, wstats.av1_failed, wstats.av1_replays, wstats.av1_repeats_dropped));
 	}
 	_drop_vp9_parts();
 	av_bsf_free(&vp9_split);
@@ -2198,7 +2412,7 @@ Dictionary V4L2Decoder::get_stats() const {
 	d["thread_cpu_seconds"] = stats.thread_cpu_seconds;
 	d["input_position"] = source.is_valid() ? stats.input_time : (double)stats.media_index / fps;
 	d["last_error"] = last_error;
-	d["codec"] = vp9 ? "vp9" : (codec == AnnexBSplitter::CODEC_H264 ? "h264" : "hevc");
+	d["codec"] = vp9 ? "vp9" : (av1 ? "av1" : (codec == AnnexBSplitter::CODEC_H264 ? "h264" : "hevc"));
 	d["format_error"] = format_error;
 	d["decoder_fault"] = decoder_fault;
 	if (vp9) {
@@ -2206,6 +2420,13 @@ Dictionary V4L2Decoder::get_stats() const {
 		d["vp9_superframes"] = stats.vp9_superframes;
 		d["vp9_split_frames"] = stats.vp9_split_frames;
 		d["vp9_hidden_frames"] = stats.vp9_hidden_frames;
+	}
+	if (av1) {
+		d["av1_hidden_frames"] = stats.av1_hidden_frames;
+		d["av1_failed"] = stats.av1_failed;
+		d["av1_replays"] = stats.av1_replays;
+		d["av1_repeats_dropped"] = stats.av1_repeats_dropped;
+		d["av1_pictures_out"] = stats.av1_pictures_out;
 	}
 	d["q10c_ycbcr"] = q10c_ycbcr;
 	return d;
@@ -2215,7 +2436,7 @@ Dictionary V4L2Decoder::get_stream_info() const {
 	Dictionary d;
 	d["path"] = file_path;
 	d["media_source"] = source.is_valid();
-	d["codec"] = vp9 ? "vp9" : (codec == AnnexBSplitter::CODEC_H264 ? "h264" : "hevc");
+	d["codec"] = vp9 ? "vp9" : (av1 ? "av1" : (codec == AnnexBSplitter::CODEC_H264 ? "h264" : "hevc"));
 	d["fps"] = fps;
 	d["width"] = stream_sps.width;
 	d["height"] = stream_sps.height;
@@ -2557,6 +2778,22 @@ bool V4L2Decoder::is_p010_available(const String &p_device_path) {
 					p010_state = 1;
 				}
 			}
+			if (av1_state < 0) {
+				// The same look tells whether the decoder has AV1 (is_av1_available()).
+				av1_state = 0;
+				for (uint32_t i = 0; i < 32; i++) {
+					struct v4l2_fmtdesc description = {};
+					description.index = i;
+					description.type = OUTPUT_TYPE;
+					if (ioctl(probe_fd, VIDIOC_ENUM_FMT, &description) < 0) {
+						break;
+					}
+					if (description.pixelformat == V4L2_PIX_FMT_AV1) {
+						av1_state = 1;
+					}
+				}
+				print_line(vformat("V4L2Decoder: the decoder %s AV1 among its coded formats (a look at the idle device).", av1_state == 1 ? "lists" : "doesn't list"));
+			}
 			::close(probe_fd);
 			MutexLock close_lock(device_close_mutex);
 			device_close_usec = OS::get_singleton()->get_ticks_usec();
@@ -2565,6 +2802,60 @@ bool V4L2Decoder::is_p010_available(const String &p_device_path) {
 	print_line(vformat("V4L2Decoder: CAPTURE formats at idle (HEVC): %s; linear 10-bit (P010) %s.", p010_formats, p010_state == 1 ? "available" : "not available"));
 	MediaSource::set_hw_10bit_available(p010_state == 1);
 	return p010_state == 1;
+}
+
+// What a session's own list of coded formats says.
+void V4L2Decoder::_note_av1_offered(bool p_offered) {
+	MutexLock lock(p010_mutex);
+	if (av1_state != (p_offered ? 1 : 0)) {
+		av1_state = p_offered ? 1 : 0;
+		print_line(vformat("V4L2Decoder: the decoder %s AV1 among its coded formats.", p_offered ? "lists" : "doesn't list"));
+	}
+}
+
+bool V4L2Decoder::is_av1_available(const String &p_device_path) {
+	MutexLock lock(p010_mutex);
+	if (av1_state >= 0) {
+		return av1_state == 1;
+	}
+	// No session has opened the device in this run yet: one look at it, spaced from other opens like any open.
+	uint64_t wait_usec = 0;
+	{
+		MutexLock close_lock(device_close_mutex);
+		const uint64_t now = OS::get_singleton()->get_ticks_usec();
+		if (device_close_usec != 0 && now < device_close_usec + DEVICE_REOPEN_USEC) {
+			wait_usec = device_close_usec + DEVICE_REOPEN_USEC - now;
+		}
+	}
+	if (wait_usec > 0) {
+		OS::get_singleton()->delay_usec(wait_usec);
+	}
+	const int probe_fd = ::open(p_device_path.utf8().get_data(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+	if (probe_fd < 0) {
+		const int open_errno = errno;
+		if (open_errno == ENOENT || open_errno == ENODEV || open_errno == EACCES) {
+			av1_state = 0; // No decoder on this machine.
+		}
+		return false; // Else maybe busy: look again next time.
+	}
+	bool listed = false;
+	for (uint32_t i = 0; i < 32; i++) {
+		struct v4l2_fmtdesc description = {};
+		description.index = i;
+		description.type = OUTPUT_TYPE;
+		if (ioctl(probe_fd, VIDIOC_ENUM_FMT, &description) < 0) {
+			break;
+		}
+		listed = listed || description.pixelformat == V4L2_PIX_FMT_AV1;
+	}
+	::close(probe_fd);
+	{
+		MutexLock close_lock(device_close_mutex);
+		device_close_usec = OS::get_singleton()->get_ticks_usec();
+	}
+	av1_state = listed ? 1 : 0;
+	print_line(vformat("V4L2Decoder: the decoder %s AV1 among its coded formats (a look at the idle device).", listed ? "lists" : "doesn't list"));
+	return listed;
 }
 
 void V4L2Decoder::set_output_buffer_count(int p_count) {
@@ -2634,6 +2925,8 @@ void V4L2Decoder::_bind_methods() {
 	ClassDB::bind_static_method("V4L2Decoder", D_METHOD("is_vp9_session_live"), &V4L2Decoder::is_vp9_session_live);
 	ClassDB::bind_static_method("V4L2Decoder", D_METHOD("get_vp9_disabled_reason"), &V4L2Decoder::get_vp9_disabled_reason);
 	ClassDB::bind_method(D_METHOD("is_vp9"), &V4L2Decoder::is_vp9);
+	ClassDB::bind_method(D_METHOD("is_av1"), &V4L2Decoder::is_av1);
+	ClassDB::bind_static_method("V4L2Decoder", D_METHOD("is_av1_available", "device_path"), &V4L2Decoder::is_av1_available, DEFVAL("/dev/video-dec0"));
 	ClassDB::bind_method(D_METHOD("is_format_error"), &V4L2Decoder::is_format_error);
 	ClassDB::bind_method(D_METHOD("is_decoder_fault"), &V4L2Decoder::is_decoder_fault);
 

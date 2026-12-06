@@ -52,6 +52,11 @@
 // V4L2Decoder holds a VP9 session at a time (is_vp9_session_live()); a second open_source() of VP9 fails with ERR_BUSY.
 // A VP9 session also stops itself, with state error, on decoder faults (DQBUF failures, a run of ERROR buffers, no
 // frame for the input fed); HWVideoTexture then goes on in software, and hardware VP9 stays off for the rest of the run.
+// AV1 (the driver of SteamOS 0.5.10 and later; is_av1_available()): one temporal unit per OUTPUT buffer, as the container
+// has it (OBUs with their sizes; no temporal delimiter needed). No flush after a seek, as with VP9. The decoder gives a
+// frame that isn't shown back as an empty ERROR buffer with no frame type, and a picture it failed on as an ERROR buffer
+// with one. The firmware fails on the first keyframe of some sessions; the units since the keyframe then go in again
+// (AV1_REPLAY_PACKETS). Failed pictures that this doesn't cure stop the session as a decoder fault.
 //
 // One long-lived session: OUTPUT (bitstream) buffers are mmapped and fed one access unit each, paced by a clock that the
 // consumer sets (set_clock()), so the queue rate the driver measures stays near the playback rate. CAPTURE buffers are
@@ -141,6 +146,14 @@ private:
 	static constexpr uint32_t VP9_ERROR_RUN = 8; // Buffers with V4L2_BUF_FLAG_ERROR in a row, without a good frame.
 	static constexpr uint32_t VP9_UNANSWERED_AUS = 3; // The no-frame timer starts when this many are fed since the last frame.
 	static constexpr double VP9_NO_FRAME_SECONDS = 4.0;
+	// AV1: the iris firmware of SteamOS 0.5.11 fails on the first keyframe of 3 to 13 sessions in 100 (and now and then on a
+	// picture soon after it); every picture is then an error until the next keyframe. The same units fed again decode
+	// (spikes/07-av1, 2026-12-06: no picture lost in 260 starts). HEVC never did this in 120 starts.
+	static constexpr uint32_t AV1_REPLAY_PACKETS = 64; // Units since the keyframe that are kept to feed again.
+	static constexpr uint64_t AV1_REPLAY_BYTES = 64u << 20;
+	static constexpr uint32_t AV1_REPLAY_TRIES = 3; // For one keyframe.
+	static constexpr uint32_t AV1_ERROR_RUN = 8; // Failed pictures in a row that feeding again didn't cure: a decoder fault.
+	static constexpr uint32_t AV1_HIDDEN_RUN = 32; // More frames "not shown" in a row than a stream can have: failures too.
 	// The mainline-style iris driver (SteamOS 0.5.10 and later): the size declared on OUTPUT for a stream larger than
 	// this in either direction. With its own size declared, an 8192x4096 10-bit stream is refused at STREAMON (ENOMEM);
 	// with this one it starts, and the real size comes with the source change. Measured on SteamOS 0.5.11, 2026-12-05
@@ -209,6 +222,11 @@ private:
 		uint64_t vp9_superframes = 0; // Of those, superframes split into frames (vp9_superframe_split).
 		uint64_t vp9_split_frames = 0; // The frames they gave, each in an OUTPUT buffer of its own.
 		uint64_t vp9_hidden_frames = 0; // Of those, frames not shown (alt-ref).
+		uint64_t av1_hidden_frames = 0; // AV1: frames not shown; the decoder gives each back as an empty ERROR buffer.
+		uint64_t av1_failed = 0; // AV1: pictures the decoder failed on (an ERROR buffer with a frame type).
+		uint64_t av1_replays = 0; // AV1: times the units since the keyframe went in again after a failure.
+		uint64_t av1_repeats_dropped = 0; // AV1: pictures that came out a second time after that, and were dropped.
+		uint64_t av1_pictures_out = 0; // AV1: pictures given out.
 	};
 
 	// Settings, read by the worker thread; change them only while closed (lead_time and verbose can change any time).
@@ -235,6 +253,8 @@ private:
 	uint64_t file_size = 0;
 	AnnexBSplitter::Codec codec = AnnexBSplitter::CODEC_HEVC;
 	bool vp9 = false; // Source mode only: VP9 packets (codec is unused then).
+	bool av1 = false; // Source mode only: AV1 temporal units (codec is unused then).
+	PackedByteArray av1_config; // The container's sequence header, for a keyframe that has none of its own.
 	uint32_t codec_fourcc = 0;
 	uint32_t capture_fourcc = 0;
 	double fps = 30.0;
@@ -263,6 +283,7 @@ private:
 	static uint64_t device_close_usec;
 	static Mutex p010_mutex;
 	static int p010_state; // -1 not looked yet, 0 no, 1 yes.
+	static int av1_state; // The same for AV1 among the coded formats (under p010_mutex).
 	static String p010_formats;
 	// The one VP9 session (see the class comment), and why hardware VP9 is off for the rest of the run ("" if it isn't).
 	static Mutex vp9_mutex;
@@ -341,6 +362,27 @@ private:
 	bool vp9_held_split = false; // `held` went through the filter (its frames are in vp9_parts, or it is one frame).
 	LocalVector<struct AVPacket *> vp9_parts;
 	uint32_t vp9_part = 0;
+	// AV1 (see AV1_REPLAY_PACKETS): the units fed since the latest keyframe, as they went in.
+	struct AV1Unit {
+		LocalVector<uint8_t> data;
+		double pts = 0.0;
+	};
+	LocalVector<AV1Unit> av1_replay;
+	uint64_t av1_replay_bytes = 0;
+	bool av1_replay_open = false; // The list starts at a keyframe and is whole (not past its limits).
+	uint32_t av1_replay_next = 0; // The next unit to feed again; av1_replay.size() when none.
+	uint32_t av1_replay_tries = 0;
+	bool av1_awaiting_key = false; // Units are on their way again: the failed pictures in front of their keyframe don't count.
+	bool av1_skipping = false; // Pictures given out before the units went in again come out once more, and are dropped.
+	double av1_replay_end_pts = 0.0;
+	double av1_newest_out = -1e18; // The latest picture time given out in this epoch.
+	uint32_t av1_hidden_run = 0;
+	// Test hook, HWVIDEO_AV1_FAIL_AT=N: the Nth picture of the session, and those after it up to the next keyframe
+	// picture, are treated as pictures the decoder failed on (what the firmware's fault looks like).
+	uint64_t av1_test_fail_at = 0;
+	uint64_t av1_test_pictures = 0;
+	bool av1_test_failing = false;
+	uint32_t av1_test_run = 0;
 
 	static double _now();
 	static String _fourcc_to_string(uint32_t p_fourcc);
@@ -376,6 +418,13 @@ private:
 	void _split_vp9_packet();
 	void _drop_vp9_parts();
 	void _log_vp9_split_summary();
+	bool _av1_replaying() const { return av1 && av1_replay_next < av1_replay.size(); }
+	void _reset_av1_replay();
+	void _keep_av1_unit(const uint8_t *p_data, uint64_t p_size, double p_pts, bool p_keyframe);
+	int _queue_av1_replay(uint32_t p_index);
+	bool _av1_picture_failed(bool p_keyframe);
+	bool _av1_picture_out(double p_time, bool p_keyframe, bool p_current);
+	static void _note_av1_offered(bool p_offered);
 	int _queue_access_unit(uint32_t p_index, const AnnexBSplitter::AccessUnit &p_au);
 	bool _hold_source_packet();
 	int _queue_source_packet(uint32_t p_index);
@@ -447,6 +496,10 @@ public:
 	Dictionary get_stream_info() const;
 	double get_fps() const { return fps; }
 	bool is_vp9() const { return vp9 && source.is_valid(); }
+	bool is_av1() const { return av1 && source.is_valid(); }
+	// Whether the decoder lists AV1 among its coded formats (the driver of SteamOS 0.5.10 and later does). A session
+	// learns it when it opens the device; before the first one it takes one look at the idle device.
+	static bool is_av1_available(const String &p_device_path = "/dev/video-dec0");
 	// Whether a V4L2Decoder holds the VP9 session now (open_source() of VP9 until close()).
 	static bool is_vp9_session_live();
 	// Why hardware VP9 is off for the rest of the run (a VP9 session had a decoder fault); "" if it isn't.
