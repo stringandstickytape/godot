@@ -390,6 +390,7 @@ private:
 	void _teardown_capture(const char *p_why);
 	String _explain_enomem(const char *p_what, int p_errno, uint32_t p_buffers, uint64_t p_buffer_size);
 	Error _export_capture(uint32_t p_index);
+	Rect2i _get_visible();
 	void _handle_events();
 	int _dequeue_capture();
 	void _send_stop();

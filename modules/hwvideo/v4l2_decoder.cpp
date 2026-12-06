@@ -1078,6 +1078,22 @@ Error V4L2Decoder::_export_capture(uint32_t p_index) {
 
 // Only after SOURCE_CHANGE: the CAPTURE format is valid only from then on. The driver can DMA a full frame into too-small
 // buffers (SMMU fault), so buffers are allocated from the format reported then, and reallocated on every later change.
+// The visible picture inside the CAPTURE buffers as the driver has it now (COMPOSE, else CROP); empty when it has none.
+Rect2i V4L2Decoder::_get_visible() {
+	struct v4l2_selection selection = {};
+	selection.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	selection.target = V4L2_SEL_TGT_COMPOSE;
+	bool ok = IOCTL_QUIET(VIDIOC_G_SELECTION, &selection, EINVAL, ENOTTY) == 0;
+	if (!ok) {
+		selection.target = V4L2_SEL_TGT_CROP;
+		ok = IOCTL_QUIET(VIDIOC_G_SELECTION, &selection, EINVAL, ENOTTY) == 0;
+	}
+	if (ok && selection.r.width > 0 && selection.r.height > 0) {
+		return Rect2i(selection.r.left, selection.r.top, selection.r.width, selection.r.height);
+	}
+	return Rect2i();
+}
+
 Error V4L2Decoder::_setup_capture() {
 	const double t_start = _now();
 	struct v4l2_format format = {};
@@ -1133,7 +1149,13 @@ Error V4L2Decoder::_setup_capture() {
 	// 10-bit: linear P010 when the driver offers it (a patched module); Q10C otherwise (the YCbCr import, or the old
 	// experiment), the only correct 10-bit output of the stock 6.18 kernel (NV12 gets the low 8 bits of each sample).
 	const uint32_t want_fourcc = is_10bit ? ((offers_p010 && !experimental_10bit) ? V4L2_PIX_FMT_P010 : V4L2_PIX_FMT_QC10C) : capture_fourcc;
+	// The visible picture as the driver has it from the stream, read before S_FMT: on the mainline-style driver S_FMT
+	// CAPTURE puts the rectangle back to the coded size (1920x1088 for 1080p H.264, 5408x2704 for 5400x2700 HEVC), and
+	// the padding would be shown as picture (SteamOS 0.5.11, 2026-12-06).
+	const Rect2i visible_from_stream = _get_visible();
+	bool format_set = false;
 	if (want_fourcc && format.fmt.pix_mp.pixelformat != want_fourcc) {
+		format_set = true;
 		struct v4l2_format want = format;
 		want.fmt.pix_mp.pixelformat = want_fourcc;
 		IOCTL(VIDIOC_S_FMT, &want);
@@ -1174,17 +1196,16 @@ Error V4L2Decoder::_setup_capture() {
 		return ERR_UNAVAILABLE;
 	}
 
-	Rect2i visible;
-	struct v4l2_selection selection = {};
-	selection.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-	selection.target = V4L2_SEL_TGT_COMPOSE;
-	bool visible_ok = IOCTL_QUIET(VIDIOC_G_SELECTION, &selection, EINVAL, ENOTTY) == 0;
-	if (!visible_ok) {
-		selection.target = V4L2_SEL_TGT_CROP;
-		visible_ok = IOCTL_QUIET(VIDIOC_G_SELECTION, &selection, EINVAL, ENOTTY) == 0;
+	Rect2i visible = _get_visible();
+	const bool from_stream_fits = visible_from_stream.has_area() && visible_from_stream.position.x >= 0 && visible_from_stream.position.y >= 0 &&
+			(uint32_t)visible_from_stream.get_end().x <= pf.width && (uint32_t)visible_from_stream.get_end().y <= pf.height;
+	if (format_set && from_stream_fits && visible != visible_from_stream) {
+		_log(vformat("the visible picture is %dx%d+%d+%d (the driver says %dx%d+%d+%d after S_FMT: the coded size).", visible_from_stream.size.x, visible_from_stream.size.y,
+				visible_from_stream.position.x, visible_from_stream.position.y, visible.size.x, visible.size.y, visible.position.x, visible.position.y));
+		visible = visible_from_stream;
 	}
-	if (visible_ok && selection.r.width > 0 && selection.r.height > 0) {
-		visible = Rect2i(selection.r.left, selection.r.top, selection.r.width, selection.r.height);
+	if (visible.has_area()) {
+		// The driver's rectangle.
 	} else if (stream_sps.valid) {
 		visible = Rect2i(0, 0, MIN((uint32_t)stream_size.width, pf.width), MIN((uint32_t)stream_size.height, pf.height));
 	} else {
