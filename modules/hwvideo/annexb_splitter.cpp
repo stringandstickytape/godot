@@ -236,6 +236,7 @@ void AnnexBSplitter::parse_h264_sps(const uint8_t *p_nal, uint64_t p_size, SPSIn
 	r_sps.display_height = height - crop_unit_y * (crop_top + crop_bottom);
 	r_sps.bit_depth = bit_depth;
 	r_sps.chroma_format = chroma;
+	r_sps.field_pictures = !frame_mbs_only;
 	r_sps.valid = true;
 }
 

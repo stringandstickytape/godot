@@ -54,6 +54,9 @@ public:
 		uint32_t display_height = 0;
 		uint32_t bit_depth = 0;
 		uint32_t chroma_format = 0;
+		// H.264: frame_mbs_only_flag is 0, so the stream may have field pictures or MBAFF frames (interlaced video, and
+		// progressive video coded for a Blu-ray as "fake interlaced").
+		bool field_pictures = false;
 		bool valid = false;
 	};
 

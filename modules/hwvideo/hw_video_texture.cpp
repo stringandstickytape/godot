@@ -1076,7 +1076,7 @@ Error HWVideoTexture::open_source(const Ref<MediaSource> &p_source) {
 	const String sw_reason = hw_reason.is_empty() ? String() : SoftwareVideoDecoder::get_unsupported_reason(info, software_max_pixels);
 	if (never_hardware && (!software_fallback || !sw_reason.is_empty())) {
 		last_error = software_fallback ? hw_reason + " " + sw_reason : hw_reason + " (software_fallback is off)";
-		print_line("HWVideoTexture: can't play VP9: " + last_error);
+		print_line(vformat("HWVideoTexture: can't play this %s video: %s", MediaSource::get_codec_display_name(info), last_error));
 		source.unref();
 		return ERR_UNAVAILABLE;
 	}

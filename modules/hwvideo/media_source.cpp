@@ -2404,6 +2404,13 @@ String MediaSource::get_hw_unsupported_reason(const VideoInfo &p_info, bool p_al
 	}
 	switch (p_info.codec) {
 		case VIDEO_CODEC_H264:
+			// H.264 above 8 bits (High 10): the iris decoder answers "session error 0x4000008: unsupported stream", every
+			// DQBUF fails and the session ends in the hang check. Measured on SteamOS 0.5.11, 2026-12-07 (the player's
+			// repository, spikes/08-decoder-followups). Before the driver offered P010 the 10-bit rule below caught it.
+			if (MAX(p_info.bit_depth, (int)p_info.sps.bit_depth) > 8) {
+				return vformat("%d-bit H.264 can't be decoded in hardware (the Frame's decoder takes 8-bit H.264 only).", MAX(p_info.bit_depth, (int)p_info.sps.bit_depth));
+			}
+			break;
 		case VIDEO_CODEC_HEVC:
 			break;
 		case VIDEO_CODEC_VP9:
@@ -2438,6 +2445,11 @@ String MediaSource::get_hw_unsupported_reason(const VideoInfo &p_info, bool p_al
 	}
 	if (p_info.sps.valid && p_info.sps.chroma_format != 1) {
 		return vformat("%s video can't be decoded in hardware (4:2:0 only).", p_info.sps.chroma_format == 2 ? "4:2:2" : (p_info.sps.chroma_format == 3 ? "4:4:4" : "Monochrome"));
+	}
+	if (p_info.codec == VIDEO_CODEC_H264 && p_info.sps.valid && p_info.sps.field_pictures) {
+		// The iris driver refuses the stream at the source change ("unsupported content ... pic_struct", then REQBUFS
+		// CAPTURE fails): measured on SteamOS 0.5.11, 2026-12-06 (the player's repository, spikes/08-decoder-followups).
+		return "Interlaced H.264 can't be decoded in hardware (the Frame's decoder takes H.264 with whole frames only).";
 	}
 	return String();
 }
@@ -2512,7 +2524,8 @@ Dictionary MediaSource::get_video_info() const {
 	d["hw_decodable"] = hw_reason.is_empty();
 	d["hw_10bit_path"] = !ten_bit ? String() : (hw_10bit_available.is_set() ? String("p010") : (q10c ? String("q10c") : String()));
 	d["hw_unsupported_reason"] = hw_reason;
-	// HWVideoTexture.open_source() decodes the rest in software up to about 1080p (its software_max_pixels can change that).
+	// HWVideoTexture.open_source() decodes the rest in software, up to a size that goes by the frame rate
+	// (SoftwareVideoDecoder::get_max_pixels(); its software_max_pixels can raise that).
 	const String sw_reason = hw_reason.is_empty() ? String() : SoftwareVideoDecoder::get_unsupported_reason(video, SoftwareVideoDecoder::DEFAULT_MAX_PIXELS);
 	d["software_decodable"] = !hw_reason.is_empty() && sw_reason.is_empty();
 	d["playable"] = hw_reason.is_empty() || sw_reason.is_empty();

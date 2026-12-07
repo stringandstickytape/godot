@@ -51,7 +51,10 @@
 // unit, no flush). Two VP9 sessions at once crash the iris firmware (SteamOS #2865; device run 2026-10-31), so at most one
 // V4L2Decoder holds a VP9 session at a time (is_vp9_session_live()); a second open_source() of VP9 fails with ERR_BUSY.
 // A VP9 session also stops itself, with state error, on decoder faults (DQBUF failures, a run of ERROR buffers, no
-// frame for the input fed); HWVideoTexture then goes on in software, and hardware VP9 stays off for the rest of the run.
+// frame for the input fed); HWVideoTexture then goes on in software with that film. The next VP9 session tries the
+// hardware again: a session that returns nothing but errors is a fault of that session (about one in 25 on SteamOS
+// 0.5.11), and so is damaged video. Only when the decoder stopped answering (is_decoder_stopped(): DQBUF failures, no
+// frame, a hang) in VP9_STOP_LIMIT VP9 sessions of a run does hardware VP9 stay off for the rest of it.
 // AV1 (the driver of SteamOS 0.5.10 and later; is_av1_available()): one temporal unit per OUTPUT buffer, as the container
 // has it (OBUs with their sizes; no temporal delimiter needed). No flush after a seek, as with VP9. The decoder gives a
 // frame that isn't shown back as an empty ERROR buffer with no frame type, and a picture it failed on as an ERROR buffer
@@ -146,6 +149,13 @@ private:
 	static constexpr uint32_t VP9_ERROR_RUN = 8; // Buffers with V4L2_BUF_FLAG_ERROR in a row, without a good frame.
 	static constexpr uint32_t VP9_UNANSWERED_AUS = 3; // The no-frame timer starts when this many are fed since the last frame.
 	static constexpr double VP9_NO_FRAME_SECONDS = 4.0;
+	static constexpr uint32_t VP9_STOP_LIMIT = 2; // VP9 sessions of a run in which the decoder stopped answering.
+	// H.264 and HEVC: a run of ERROR buffers is not a fault. The decoder gives one for each picture of damaged video
+	// (and for those that refer to it) and comes back by itself at the next whole keyframe: 70 to 190 in a row with
+	// 3 to 7 s of damaged packets, then pictures again (spikes/08-decoder-followups, 2026-12-07). No session of either
+	// codec has been seen to fail by itself (HEVC: none in 120 starts). So the run is only written to the log.
+	static constexpr uint32_t ERROR_RUN_NOTE = 30;
+	static constexpr uint32_t ERROR_RUN_NOTES = 5; // In one session.
 	// AV1: the iris firmware of SteamOS 0.5.11 fails on the first keyframe of 3 to 13 sessions in 100 (and now and then on a
 	// picture soon after it); every picture is then an error until the next keyframe. The same units fed again decode
 	// (spikes/07-av1, 2026-12-06: no picture lost in 260 starts). HEVC never did this in 120 starts.
@@ -278,6 +288,7 @@ private:
 	Stats stats;
 	bool format_error = false; // The error is a CAPTURE format the player can't show (e.g. no P010 for 10-bit VP9).
 	bool decoder_fault = false; // The error is the decoder's (DQBUF failures, ERROR buffers, no frames, HANG).
+	bool decoder_stopped = false; // A decoder fault in which it stopped answering (not a run of ERROR buffers).
 
 	static Mutex device_close_mutex;
 	static uint64_t device_close_usec;
@@ -285,9 +296,11 @@ private:
 	static int p010_state; // -1 not looked yet, 0 no, 1 yes.
 	static int av1_state; // The same for AV1 among the coded formats (under p010_mutex).
 	static String p010_formats;
-	// The one VP9 session (see the class comment), and why hardware VP9 is off for the rest of the run ("" if it isn't).
+	// The one VP9 session (see the class comment), the VP9 sessions of this run in which the decoder stopped answering,
+	// and why hardware VP9 is off for the rest of the run ("" if it isn't).
 	static Mutex vp9_mutex;
 	static const V4L2Decoder *vp9_owner;
+	static uint32_t vp9_stops;
 	static String vp9_disabled_reason;
 
 	// Worker thread only.
@@ -353,6 +366,8 @@ private:
 	uint32_t dqbuf_failures = 0; // In a row.
 	int dqbuf_errno = 0; // Of the last one.
 	uint32_t error_run = 0; // ERROR buffers since the last good frame.
+	bool error_run_noted = false; // H.264, HEVC: this run is in the log (ERROR_RUN_NOTE).
+	uint32_t error_run_notes = 0;
 	uint32_t fed_since_frame = 0;
 	double t_unanswered = 0.0; // When the VP9_UNANSWERED_AUS-th access unit since the last frame was fed (0: not now).
 	// VP9 superframes: FFmpeg's vp9_superframe_split (null if FFmpeg lacks it: superframes then go in whole), the frames of
@@ -383,6 +398,8 @@ private:
 	uint64_t av1_test_pictures = 0;
 	bool av1_test_failing = false;
 	uint32_t av1_test_run = 0;
+	// Test hook, HWVIDEO_VP9_STOP_AT=N: after N pictures a VP9 session ends as if the decoder had stopped answering.
+	uint64_t vp9_test_stop_at = 0;
 
 	static double _now();
 	static String _fourcc_to_string(uint32_t p_fourcc);
@@ -392,7 +409,8 @@ private:
 	void _log(const String &p_message) const;
 	void _log_verbose(const String &p_message) const;
 	void _fail(const String &p_message);
-	void _fail_decoder(const String &p_message); // _fail() for a decoder fault (decoder_fault).
+	// _fail() for a decoder fault (decoder_fault). p_stopped: it stopped answering (decoder_stopped).
+	void _fail_decoder(const String &p_message, bool p_stopped = true);
 	bool _check_vp9_faults(double p_now);
 	void _release_vp9();
 	void _set_state(State p_state);
@@ -492,6 +510,7 @@ public:
 	// With state error: the error is a CAPTURE format the player can't show / a decoder fault (see the members).
 	bool is_format_error() const;
 	bool is_decoder_fault() const;
+	bool is_decoder_stopped() const;
 	Dictionary get_stats() const;
 	Dictionary get_stream_info() const;
 	double get_fps() const { return fps; }
@@ -502,7 +521,8 @@ public:
 	static bool is_av1_available(const String &p_device_path = "/dev/video-dec0");
 	// Whether a V4L2Decoder holds the VP9 session now (open_source() of VP9 until close()).
 	static bool is_vp9_session_live();
-	// Why hardware VP9 is off for the rest of the run (a VP9 session had a decoder fault); "" if it isn't.
+	// Why hardware VP9 is off for the rest of the run (the decoder stopped answering in VP9_STOP_LIMIT VP9 sessions);
+	// "" if it isn't.
 	static String get_vp9_disabled_reason();
 
 	void set_device_path(const String &p_path);

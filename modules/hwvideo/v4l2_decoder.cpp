@@ -86,6 +86,7 @@ int V4L2Decoder::av1_state = -1;
 String V4L2Decoder::p010_formats;
 Mutex V4L2Decoder::vp9_mutex;
 const V4L2Decoder *V4L2Decoder::vp9_owner = nullptr;
+uint32_t V4L2Decoder::vp9_stops = 0;
 String V4L2Decoder::vp9_disabled_reason;
 
 #define IOCTL(m_request, m_arg) _ioctl(fd, (m_request), (m_arg), #m_request)
@@ -164,10 +165,11 @@ void V4L2Decoder::_fail(const String &p_message) {
 	ERR_PRINT("V4L2Decoder: " + p_message);
 }
 
-void V4L2Decoder::_fail_decoder(const String &p_message) {
+void V4L2Decoder::_fail_decoder(const String &p_message, bool p_stopped) {
 	{
 		MutexLock lock(mutex);
 		decoder_fault = true;
+		decoder_stopped = p_stopped;
 	}
 	_fail(p_message);
 }
@@ -304,19 +306,35 @@ bool V4L2Decoder::_av1_picture_out(double p_time, bool p_keyframe, bool p_curren
 // VP9 only: true (and state error) when the decoder looks broken. The firmware crash of two VP9 sessions showed as
 // DQBUF EINVAL on both; a wedged firmware also shows as input taken and nothing coming out.
 bool V4L2Decoder::_check_vp9_faults(double p_now) {
+	if (!vp9 && !av1) {
+		// H.264, HEVC: see ERROR_RUN_NOTE.
+		if (error_run == 0) {
+			error_run_noted = false;
+		} else if (error_run >= ERROR_RUN_NOTE && !error_run_noted) {
+			error_run_noted = true;
+			if (error_run_notes++ < ERROR_RUN_NOTES) {
+				_log(vformat("%d buffers in a row came back with V4L2_BUF_FLAG_ERROR and no picture: damaged video, most likely. The session goes on: the pictures come back at the next whole keyframe.", error_run));
+			}
+		}
+		return false;
+	}
 	if (av1 && error_run >= AV1_ERROR_RUN) {
-		_fail_decoder(vformat("AV1 decoder fault: the decoder failed on %d pictures in a row, and feeding the units since the keyframe again did not cure it. Stopping the hardware session.", error_run));
+		_fail_decoder(vformat("AV1 decoder fault: the decoder failed on %d pictures in a row, and feeding the units since the keyframe again did not cure it. Stopping the hardware session.", error_run), false);
 		return true;
 	}
 	if (!vp9) {
 		return false;
+	}
+	if (vp9_test_stop_at > 0 && wstats.frames_decoded >= vp9_test_stop_at) {
+		_fail_decoder(vformat("VP9 decoder fault (a test, HWVIDEO_VP9_STOP_AT=%d): taken as a decoder that stopped answering. Stopping the hardware session.", vp9_test_stop_at));
+		return true;
 	}
 	if (dqbuf_failures >= VP9_DQBUF_FAILURES) {
 		_fail_decoder(vformat("VP9 decoder fault: %d DQBUFs in a row failed (%s). Firmware crash? Check 'sudo dmesg | grep -iE \"iris|0x5000003\"'. Stopping the hardware session.", dqbuf_failures, strerror(dqbuf_errno)));
 		return true;
 	}
 	if (error_run >= VP9_ERROR_RUN) {
-		_fail_decoder(vformat("VP9 decoder fault: %d buffers in a row came back with V4L2_BUF_FLAG_ERROR and no picture. Stopping the hardware session.", error_run));
+		_fail_decoder(vformat("VP9 decoder fault: %d buffers in a row came back with V4L2_BUF_FLAG_ERROR and no picture. Stopping the hardware session.", error_run), false);
 		return true;
 	}
 	if (t_unanswered > 0.0) {
@@ -358,6 +376,11 @@ bool V4L2Decoder::is_format_error() const {
 bool V4L2Decoder::is_decoder_fault() const {
 	MutexLock lock(mutex);
 	return decoder_fault;
+}
+
+bool V4L2Decoder::is_decoder_stopped() const {
+	MutexLock lock(mutex);
+	return decoder_stopped;
 }
 
 void V4L2Decoder::_set_state(State p_state) {
@@ -423,8 +446,19 @@ Error V4L2Decoder::_open_device() {
 		}
 		if (wait_usec > 0) {
 			_log_verbose(vformat("waiting %d ms since the last close before reopening the device.", wait_usec / 1000));
-			OS::get_singleton()->delay_usec(wait_usec);
+			// In slices: close() doesn't wait the time out, and the device isn't opened just to be closed again.
+			const uint64_t until = OS::get_singleton()->get_ticks_usec() + wait_usec;
+			while (!exit_requested.is_set()) {
+				const uint64_t now = OS::get_singleton()->get_ticks_usec();
+				if (now >= until) {
+					break;
+				}
+				OS::get_singleton()->delay_usec(MIN(until - now, (uint64_t)20000));
+			}
 		}
+	}
+	if (exit_requested.is_set()) {
+		return ERR_SKIP; // close() waits for the worker: the device isn't opened just to be closed again.
 	}
 
 	fd = ::open(device_path.utf8().get_data(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
@@ -1801,7 +1835,7 @@ void V4L2Decoder::_process_inbox() {
 		// has to start again; otherwise it just continues with the keyframe (and its parameter sets) the source delivers.
 		if (source->get_serial() != serial && !pending_reconfig && !need_setup) {
 			if (stop_sent || stop_failed || ended) {
-				if (_restart_session_source("seek after the end") != OK) {
+				if (_restart_session_source("seek after the end") != OK && !exit_requested.is_set()) {
 					_fail("Restarting the session for the seek failed.");
 				}
 			} else {
@@ -1820,7 +1854,7 @@ void V4L2Decoder::_seek_to_start(uint32_t p_serial) {
 		AnnexBSplitter::AccessUnit first;
 		first.sps_width = stream_sps.width;
 		first.sps_height = stream_sps.height;
-		if (_restart_session(first, 0, "seek to start after the end") != OK) {
+		if (_restart_session(first, 0, "seek to start after the end") != OK && !exit_requested.is_set()) {
 			_fail("Restarting the session for the seek failed.");
 		}
 		return;
@@ -2046,11 +2080,17 @@ void V4L2Decoder::_thread_func(void *p_userdata) {
 	self->_close_device("session end");
 	self->_publish_stats();
 	if (self->vp9 && self->is_decoder_fault()) {
-		// The firmware may have crashed (the rebind service reloads it): no more hardware VP9 in this run.
+		// A run of ERROR buffers is that session's fault, or damaged video: the next VP9 session tries the hardware
+		// again. When the decoder stopped answering, the firmware may have crashed (the rebind service reloads it): one
+		// more try, then no more hardware VP9 in this run.
+		const bool stopped = self->is_decoder_stopped();
 		MutexLock lock(vp9_mutex);
-		if (vp9_disabled_reason.is_empty()) {
-			vp9_disabled_reason = "The hardware decoder failed on VP9 earlier in this run, so VP9 decodes in software until the player restarts.";
+		vp9_stops += stopped ? 1 : 0;
+		if (stopped && vp9_stops >= VP9_STOP_LIMIT && vp9_disabled_reason.is_empty()) {
+			vp9_disabled_reason = vformat("The hardware decoder stopped on VP9 %d times in this run, so VP9 decodes in software until the player restarts.", vp9_stops);
 			self->_log("hardware VP9 is off for the rest of this run (after: " + self->get_last_error() + ").");
+		} else if (vp9_disabled_reason.is_empty()) {
+			self->_log(vformat("a decoder fault on VP9 (%s); the next VP9 video tries the hardware again.", stopped ? vformat("the decoder stopped answering: %d of %d before hardware VP9 is off for the run", vp9_stops, VP9_STOP_LIMIT) : String("a run of errors")));
 		}
 	}
 	self->worker_finished.set();
@@ -2071,7 +2111,7 @@ Error V4L2Decoder::open(const String &p_path, const String &p_codec, double p_fp
 		MutexLock lock(mutex);
 		state = STATE_CLOSED;
 		last_error = String();
-		format_error = decoder_fault = false;
+		format_error = decoder_fault = decoder_stopped = false;
 	}
 	Error err = _map_file(p_path, file_data, file_size);
 	if (err != OK) {
@@ -2112,7 +2152,7 @@ Error V4L2Decoder::open_source(const Ref<MediaSource> &p_source) {
 		MutexLock lock(mutex);
 		state = STATE_CLOSED;
 		last_error = String();
-		format_error = decoder_fault = false;
+		format_error = decoder_fault = decoder_stopped = false;
 	}
 	const MediaSource::VideoInfo &info = p_source->get_video_stream_info();
 	const String path = p_source->get_path();
@@ -2182,7 +2222,8 @@ Error V4L2Decoder::open_source(const Ref<MediaSource> &p_source) {
 	return err;
 }
 
-// Resets the worker state, opens the device (so a missing decoder fails here, synchronously) and starts the worker.
+// Resets the worker state, checks that the device is there (so a missing decoder fails here, synchronously) and starts
+// the worker, which opens it.
 Error V4L2Decoder::_start_worker() {
 	codec_fourcc = vp9 ? V4L2_PIX_FMT_VP9 : (av1 ? V4L2_PIX_FMT_AV1 : (codec == AnnexBSplitter::CODEC_H264 ? V4L2_PIX_FMT_H264 : V4L2_PIX_FMT_HEVC));
 	const CharString capture_name = capture_format.utf8();
@@ -2211,6 +2252,8 @@ Error V4L2Decoder::_start_worker() {
 	dqbuf_failures = 0;
 	dqbuf_errno = 0;
 	error_run = 0;
+	error_run_noted = false;
+	error_run_notes = 0;
 	fed_since_frame = 0;
 	t_unanswered = 0.0;
 	epochs.clear();
@@ -2221,6 +2264,10 @@ Error V4L2Decoder::_start_worker() {
 	av1_test_fail_at = 0;
 	av1_test_pictures = 0;
 	av1_test_failing = false;
+	vp9_test_stop_at = vp9 ? (uint64_t)MAX(OS::get_singleton()->get_environment("HWVIDEO_VP9_STOP_AT").to_int(), (int64_t)0) : 0;
+	if (vp9_test_stop_at > 0) {
+		_log(vformat("HWVIDEO_VP9_STOP_AT=%d: this session ends after %d pictures as if the decoder had stopped answering (a test).", vp9_test_stop_at, vp9_test_stop_at));
+	}
 	if (av1) {
 		av1_replay.reserve(AV1_REPLAY_PACKETS);
 		av1_test_fail_at = (uint64_t)MAX(OS::get_singleton()->get_environment("HWVIDEO_AV1_FAIL_AT").to_int(), (int64_t)0);
@@ -2235,13 +2282,16 @@ Error V4L2Decoder::_start_worker() {
 	buffers_returned.clear();
 	layout_valid = false;
 
-	Error err = _open_device();
-	if (err != OK) {
-		return err;
+	// The worker opens the device (_start_session()): an open waits until DEVICE_REOPEN_USEC after the last close, and
+	// the caller's thread (the main thread, at every change of film) must not. A decoder that isn't there fails here.
+	if (access(device_path.utf8().get_data(), R_OK | W_OK) != 0) {
+		const int e = errno;
+		_fail(vformat("Can't open the decoder %s: %s. V4L2Decoder needs a V4L2 stateful decoder, e.g. the Steam Frame's (Qualcomm iris, /dev/video-dec0).%s", device_path, strerror(e),
+				e == EACCES ? " Check the device permissions and the user's groups." : ""));
+		return ERR_CANT_OPEN;
 	}
 	wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 	if (wake_fd < 0) {
-		_close_device("eventfd failed");
 		_fail(vformat("eventfd failed: %s.", strerror(errno)));
 		return ERR_CANT_CREATE;
 	}
@@ -2415,6 +2465,7 @@ Dictionary V4L2Decoder::get_stats() const {
 	d["codec"] = vp9 ? "vp9" : (av1 ? "av1" : (codec == AnnexBSplitter::CODEC_H264 ? "h264" : "hevc"));
 	d["format_error"] = format_error;
 	d["decoder_fault"] = decoder_fault;
+	d["decoder_stopped"] = decoder_stopped;
 	if (vp9) {
 		d["vp9_packets"] = stats.vp9_packets;
 		d["vp9_superframes"] = stats.vp9_superframes;
@@ -2929,6 +2980,7 @@ void V4L2Decoder::_bind_methods() {
 	ClassDB::bind_static_method("V4L2Decoder", D_METHOD("is_av1_available", "device_path"), &V4L2Decoder::is_av1_available, DEFVAL("/dev/video-dec0"));
 	ClassDB::bind_method(D_METHOD("is_format_error"), &V4L2Decoder::is_format_error);
 	ClassDB::bind_method(D_METHOD("is_decoder_fault"), &V4L2Decoder::is_decoder_fault);
+	ClassDB::bind_method(D_METHOD("is_decoder_stopped"), &V4L2Decoder::is_decoder_stopped);
 
 	ClassDB::bind_method(D_METHOD("open", "path", "codec", "fps"), &V4L2Decoder::open);
 	ClassDB::bind_method(D_METHOD("open_source", "source"), &V4L2Decoder::open_source);

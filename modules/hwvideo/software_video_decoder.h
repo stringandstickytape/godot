@@ -56,12 +56,18 @@ struct SwsContext;
 class SoftwareVideoDecoder {
 public:
 	static constexpr uint32_t SLOT_COUNT = 8;
-	// The largest frame decoded in software by default: 1920x1088.
+	// The frame size that is decoded in software at any frame rate (HWVideoTexture.software_max_pixels): 1920x1088.
 	static constexpr int64_t DEFAULT_MAX_PIXELS = 1920 * 1088;
-	// AV1 (dav1d, the fastest of the software decoders, NEON, many threads) may go further: pixels per second up to 4K at
-	// 30 fps (2560x1440 at 60), never less than the general limit. See docs/decisions.md D15.
-	static constexpr int64_t AV1_MAX_PIXELS = 3840 * 2176;
-	static constexpr double AV1_MAX_PIXEL_RATE = 3840.0 * 2160.0 * 30.0;
+	// Larger frames go by pixels per second: up to 4K at 30 fps (2560x1440 at 60). Measured on the Frame (SteamOS 0.5.11,
+	// 2026-12-07, four decoder threads, three busy threads beside them to stand for the player's own; the player's
+	// repository, spikes/08-decoder-followups): H.264 at 8 and 10 bits, HEVC and VP9 keep up there, with 0.8 to 1.7
+	// cores; at 4K and 60 fps HEVC and 10-bit H.264 do not. AV1 (dav1d) had this limit before.
+	static constexpr int64_t MAX_PIXELS = 3840 * 2176;
+	static constexpr double MAX_PIXEL_RATE = 3840.0 * 2160.0 * 30.0;
+	// Pictures that go through swscale (not 4:2:0 at 8 or 10 bits: 4:2:2, 4:4:4, 12 bits, RGB) cost 9 ms each at
+	// 2560x1440 on one thread: up to 2560x1440 at 30 fps, 1920x1088 at 60. 4K 4:2:2 at 30 fps did not keep up.
+	static constexpr int64_t CONVERTED_MAX_PIXELS = 2560 * 1440;
+	static constexpr double CONVERTED_MAX_PIXEL_RATE = 1920.0 * 1088.0 * 60.0;
 
 	struct Frame {
 		uint32_t slot = 0;
@@ -138,8 +144,10 @@ public:
 	// Empty if this stream can be decoded here (a decoder in this build, size up to get_max_pixels()); else why not.
 	static String get_unsupported_reason(const MediaSource::VideoInfo &p_info, int64_t p_max_pixels);
 	// The largest frame (pixels) decoded in software for this stream: p_max_pixels (HWVideoTexture.software_max_pixels,
-	// 1920x1088 by default) for every codec, more for AV1 (see AV1_MAX_PIXEL_RATE).
+	// 1920x1088 by default) at any frame rate, and more where the stream's frame rate leaves room (see MAX_PIXEL_RATE).
 	static int64_t get_max_pixels(const MediaSource::VideoInfo &p_info, int64_t p_max_pixels);
+	// Whether the stream's pictures go through swscale (see CONVERTED_MAX_PIXELS), as far as its video info tells.
+	static bool is_converted(const MediaSource::VideoInfo &p_info);
 
 	Error open(const Ref<MediaSource> &p_source, int p_threads, String &r_error);
 	void close();

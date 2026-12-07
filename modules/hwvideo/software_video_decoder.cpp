@@ -79,13 +79,19 @@ static String _describe_pixels(int64_t p_pixels) {
 	return vformat("%d pixels", p_pixels);
 }
 
-int64_t SoftwareVideoDecoder::get_max_pixels(const MediaSource::VideoInfo &p_info, int64_t p_max_pixels) {
-	if (p_info.codec != MediaSource::VIDEO_CODEC_AV1) {
-		return p_max_pixels;
+bool SoftwareVideoDecoder::is_converted(const MediaSource::VideoInfo &p_info) {
+	// What _output_frame() copies (4:2:0 at 8 bits) or rounds (4:2:0 at 10 bits) doesn't.
+	if (p_info.pixel_format.is_empty()) {
+		return p_info.bit_depth > 10 || (p_info.sps.valid && (p_info.sps.chroma_format != 1 || p_info.sps.bit_depth > 10));
 	}
+	return p_info.pixel_format != "yuv420p" && p_info.pixel_format != "yuvj420p" && p_info.pixel_format != "yuv420p10le";
+}
+
+int64_t SoftwareVideoDecoder::get_max_pixels(const MediaSource::VideoInfo &p_info, int64_t p_max_pixels) {
 	const double fps = p_info.fps >= 1.0 && p_info.fps <= 240.0 ? p_info.fps : 30.0;
-	const int64_t av1 = MIN(AV1_MAX_PIXELS, (int64_t)(AV1_MAX_PIXEL_RATE / MAX(fps, 30.0)));
-	return MAX(p_max_pixels, av1);
+	const bool converted = is_converted(p_info);
+	const int64_t by_rate = (int64_t)((converted ? CONVERTED_MAX_PIXEL_RATE : MAX_PIXEL_RATE) / MAX(fps, 30.0));
+	return MAX(p_max_pixels, MIN(converted ? CONVERTED_MAX_PIXELS : MAX_PIXELS, by_rate));
 }
 
 String SoftwareVideoDecoder::get_unsupported_reason(const MediaSource::VideoInfo &p_info, int64_t p_max_pixels) {
@@ -101,8 +107,13 @@ String SoftwareVideoDecoder::get_unsupported_reason(const MediaSource::VideoInfo
 	}
 	const int64_t max_pixels = get_max_pixels(p_info, p_max_pixels);
 	if ((int64_t)p_info.width * p_info.height > max_pixels) {
-		if (p_info.codec == MediaSource::VIDEO_CODEC_AV1) {
-			return vformat("%dx%d AV1 at %.0f fps is too much to decode in software on the Frame (up to %s at 30 fps, 2560x1440 at 60).", p_info.width, p_info.height, p_info.fps, _describe_pixels(AV1_MAX_PIXELS));
+		if (max_pixels > p_max_pixels || p_max_pixels == DEFAULT_MAX_PIXELS) {
+			// The limit is the pixel rate's.
+			if (is_converted(p_info)) {
+				return vformat("%dx%d %s (%s) at %.0f fps is too much to decode in software on the Frame (up to %s at 30 fps, 1920x1080 at 60, for video that isn't 4:2:0 at 8 or 10 bits).", p_info.width, p_info.height, name,
+						p_info.pixel_format.is_empty() ? String("not 4:2:0") : p_info.pixel_format, p_info.fps, _describe_pixels(CONVERTED_MAX_PIXELS));
+			}
+			return vformat("%dx%d %s at %.0f fps is too much to decode in software on the Frame (up to %s at 30 fps, 2560x1440 at 60).", p_info.width, p_info.height, name, p_info.fps, _describe_pixels(MAX_PIXELS));
 		}
 		return vformat("%dx%d %s is too large to decode in software on the Frame (up to %s).", p_info.width, p_info.height, name, _describe_pixels(max_pixels));
 	}
